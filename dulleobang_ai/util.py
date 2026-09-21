@@ -1,11 +1,15 @@
 """Small shared helpers without heavy dependencies: GLB reading and writing, the copy-on-write room store with shared
 texture atlases, glass and fill helpers, fixture shapes, photo selection and the built-in fixture list.
 """
+from pathlib import Path
 import json
+import os
 import struct
 import sys
 
 import numpy as np
+
+ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
 
 def to_linear(srgb):
@@ -70,6 +74,53 @@ def chunks(path):
     return data, json.loads(data[20:20 + length]), data[28 + length:28 + length + size]
 
 
+
+
+DARK, CLOSE_DEPTH = 40, 0.35   # junk(): mean luma (0-255) under which, median LiDAR (m) under which a photo shows nothing of the room
+def junk(capture):
+    """Photos that show nothing of the room and still pass every depth test: one nearly black (a finger over the lens:
+    back, median LiDAR 26 cm, its far pixels without LiDAR). They painted a dark blot on that room's white wall. Mean
+    luma of the 960x720 photo under DARK, or median LiDAR depth under CLOSE_DEPTH; kept in
+    runs/<capture>_meshroom/photo_junk.json (computed once, a few seconds)."""
+    import numpy as np
+    from PIL import Image
+    art = Path(ART)
+    record = art / f'runs/{capture}_meshroom/photo_junk.json'
+    if record.is_file():
+        return set(json.loads(record.read_text())['junk'])
+    bundle = art / f'scenes/{capture}_960_rgbd/capture'
+    rows = json.loads((bundle / 'frames.json').read_text())
+    found = []
+    for index, row in enumerate(rows):
+        luma = float(np.asarray(Image.open(bundle / row['rgb']).convert('L').reduce(4)).mean())
+        depth = np.asarray(Image.open(bundle / row['depth']), dtype=np.float32) * 0.001
+        confidence = np.asarray(Image.open(bundle / row['confidence']))
+        valid = depth[(confidence >= 1) & (depth > 0)]
+        close = len(valid) and float(np.median(valid)) < CLOSE_DEPTH
+        if luma < DARK or close:
+            found.append(index)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(dict(capture=capture, dark=DARK, close_depth_m=CLOSE_DEPTH, junk=found), indent=1))
+    return set(found)
+def skipped(least=None, capture=None):
+    """Besides the thinning and photo_check.py's list:"""
+    if capture is not None and os.environ.get('MESH_SKIP_JUNK', '1') == '1':
+        return skipped(least) | junk(capture)
+    every = int(os.environ.get('MESH_PHOTO_EVERY', '1'))
+    thinned = set()
+    if every > 1:
+        count = int(os.environ.get('MESH_PHOTO_COUNT', '100000'))
+        thinned = {index for index in range(count) if index % every}
+    # MESH_SKIP_EXTRA=288-298,317: photos a person looked through and left out by hand (a finger over the lens)
+    for part in filter(None, os.environ.get('MESH_SKIP_EXTRA', '').split(',')):
+        first, _, last = part.partition('-')
+        thinned |= set(range(int(first), int(last or first) + 1))
+    path = os.environ.get('MESH_SKIP_PHOTOS')
+    if not path or not Path(path).exists():
+        return thinned
+    report = json.loads(Path(path).read_text())
+    least = float(os.environ.get('MESH_SKIP_BELOW', report.get('least', 0.15))) if least is None else least
+    return thinned | {row['photo'] for row in report['rows'] if row.get('hit') is not None and row['hit'] < least}
 
 
 COMMANDS = {}
