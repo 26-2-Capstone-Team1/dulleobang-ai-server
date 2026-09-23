@@ -123,6 +123,11 @@ def skipped(least=None, capture=None):
     return thinned | {row['photo'] for row in report['rows'] if row.get('hit') is not None and row['hit'] < least}
 
 
+FIXTURES = {'sink', 'stove', 'oven', 'dishwasher', 'toilet', 'bathtub', 'fireplace', 'stairs'}
+FREE = {'toilet', 'sink'}     # fixtures SAM 3D makes whole all the same: a toilet, a basin on the wall; a sink in a worktop (a piece under
+HANGS, PANEL = 0.9, 0.06      # metres above the floor from which a piece counts as hung on the wall; thinner than this is a door leaf or a mirror
+
+
 COMMANDS = {}
 
 
