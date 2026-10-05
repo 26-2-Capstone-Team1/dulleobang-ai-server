@@ -8,10 +8,15 @@ import argparse
 import json
 import os
 import sys
+import time
 
 import cv2
 import numpy as np
+import open3d as o3d
+import open3d.core as o3c
 import torch
+
+from .util import write_glb
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -92,7 +97,209 @@ def main_depth_consistency():
     print(f'{keep.sum():,} of {valid.sum():,} LiDAR returns consistent across views ({keep.sum() / valid.sum():.3f})')
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency}
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+def main_tsdf_gpu():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--poses', required=True)
+    ap.add_argument('--voxel', type=float, default=0.01)
+    ap.add_argument('--trunc', type=float, default=5.0, help='truncation in voxels')
+    ap.add_argument('--confidence', type=int, default=1)
+    ap.add_argument('--drop', default='clutter', help='SAM 3 mask set to leave out: clutter, occluders or none')
+    ap.add_argument('--smallest', type=int, default=2000, help='connected pieces with fewer triangles are dropped')
+    ap.add_argument('--median', type=int, default=0, help='median filter size on each LiDAR depth map before fusion (0 = off)')
+    ap.add_argument('--edge', type=int, default=1, help='1: drop LiDAR pixels on depth edges (flying pixels)')
+    ap.add_argument('--min-weight', type=float, default=3.0, help='observations a voxel needs to make surface')
+    ap.add_argument('--taubin', type=int, default=5, help='Taubin smoothing iterations (no shrinking; 0 = off)')
+    ap.add_argument('--keep-above', type=float, default=0.0,
+                    help='masked pixels higher than this above the floor (m) are kept: a projector or lamp on the ceiling is '
+                         'part of the room, not furniture to take out (0 = off)')
+    ap.add_argument('--glass', type=int, default=0, help='1: RoomPlan windows are glass: a LiDAR ray that crosses one is cut at '
+                    'its plane (and a ray that returned nothing through it gets the plane), so the pane is a flat surface '
+                    'where the glass is, not the corridor seen through it; 2: only frosted panes, those where LiDAR '
+                    'itself returns from the glass often (--frosted share of the rays crossing it); clear glass keeps the '
+                    'room behind it, which the photos show with its own parallax')
+    ap.add_argument('--recess', type=float, default=0.6, help='windows set up to this far back in the wall are found from the '
+                    'LiDAR returns behind the wall face and cut at their glass, so the niche (reveals, sill) stays; 0: off')
+    ap.add_argument('--frosted', type=float, default=0.1)
+    ap.add_argument('--consistency', type=int, default=0, help='1: drop LiDAR returns other views saw through '
+                    '(depth_consistency.py: multi-view free space, before fusion)')
+    ap.add_argument('--depth-dir', default='', help='depth maps under the bundle (e.g. depth_pda: promptda_depth.py) instead of '
+                    'the raw LiDAR; their confidence from <dir>_conf')
+    ap.add_argument('--session', default='', help='merged capture: only this session\'s frames (poses.json session path)')
+    ap.add_argument('--skip', default='', help='JSON with a "bad" list of frame indices left out (frame_consistency: photos whose depth '
+                    'disagrees with the room)')
+    ap.add_argument('--out', default=None)
+    a = ap.parse_args()
+    t0 = time.time()
+    bundle = SCENES / f'{a.capture}_960_rgbd' / 'capture'
+    rows = json.loads((bundle / 'frames.json').read_text())
+    z = np.load(a.poses)
+    c2w, K960 = z['c2w'], z['K']
+    masks = SCENES / f'{a.capture}_mesh/ws_scene/masks_sam3' / a.drop if a.drop != 'none' else None
+    dev = o3c.Device('CUDA:0')
+    floor = 0.0
+    if a.keep_above > 0:
+        from .bake import lidar_floor
+        floor = lidar_floor(SCENES / f'{a.capture}_960_rgbd', c2w, K960)
+        print(f'floor {floor:+.3f} m; masks kept above {floor + a.keep_above:+.3f} m')
+    panes = []
+    if a.glass:
+        src = Path(json.loads((SCENES / f'{a.capture}_960_rgbd' / 'scene.json').read_text())['source'])
+        A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]                  # ARKit -> bundle
+        for o in json.loads((src / 'roomplan.json').read_text()).get('windows', []):
+            M = np.array(o['transform']).reshape(4, 4).T
+            panes.append((np.linalg.inv(A @ M), np.array(o['dimensions'][:2]) / 2))
+        if a.recess and panes:                       # windows set into the wall: RoomPlan puts the pane on the wall face,
+            # but the glass sits back in a niche (reveals, a sill); the LiDAR returns behind the wall face show where
+            zs = [[] for _ in panes]
+            for i in range(0, len(rows), 10):
+                d = cv2.imread(str(bundle / rows[i]['depth']), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+                s_ = d.shape[1] / 960.0
+                yy, xx = np.nonzero(d > 0)
+                dd = d[yy, xx]
+                P = np.stack([((xx + 0.5) / s_ - 0.5 - K960[i][0, 2]) / K960[i][0, 0] * dd,
+                              ((yy + 0.5) / s_ - 0.5 - K960[i][1, 2]) / K960[i][1, 1] * dd, dd, np.ones_like(dd)], 1)
+                for k, (Tw, hh) in enumerate(panes):
+                    loc = P @ (Tw @ c2w[i]).T
+                    ins = (np.abs(loc[:, 0]) < hh[0] - 0.08) & (np.abs(loc[:, 1]) < hh[1] - 0.08) & (np.abs(loc[:, 2]) < a.recess)
+                    zs[k].append(loc[ins, 2])
+            moved = []
+            for k, (Tw, hh) in enumerate(panes):
+                z = np.concatenate(zs[k]) if zs[k] else np.zeros(0)
+                behind = z[z < -0.06]                                # the room is on +z (checked: every camera)
+                if len(z) > 2000 and len(behind) > 0.15 * len(z):
+                    h, e = np.histogram(behind, bins=int(a.recess / 0.02), range=(-a.recess, -0.06))
+                    zr = float(-(e[np.argmax(h)] + 0.01))             # the densest depth behind the face: the glass
+                    S = np.eye(4); S[2, 3] = zr                       # pane frame: plane moved back to z = -zr
+                    Tw = S @ Tw
+                    print(f'pane {k}: set {zr * 100:.0f} cm back in the wall ({len(behind) / len(z):.2f} of the returns behind its face)', flush=True)
+                moved.append((Tw, hh))
+            panes = moved
+        if a.glass == 2 and panes:                   # which panes are frosted: LiDAR returns at the glass itself
+            near_n, all_n = np.zeros(len(panes)), np.zeros(len(panes))
+            for i in range(0, len(rows), 10):
+                d = cv2.imread(str(bundle / rows[i]['depth']), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+                s_ = d.shape[1] / 960.0
+                yy, xx = np.mgrid[0:d.shape[0], 0:d.shape[1]]
+                r = np.stack([((xx + 0.5) / s_ - 0.5 - K960[i][0, 2]) / K960[i][0, 0],
+                              ((yy + 0.5) / s_ - 0.5 - K960[i][1, 2]) / K960[i][1, 1], np.ones(d.shape)], -1)
+                for k, (Tw, hh) in enumerate(panes):
+                    T = Tw @ c2w[i]
+                    with np.errstate(divide='ignore', invalid='ignore'):
+                        zc = -T[2, 3] / (r @ T[2, :3])
+                    lx = zc * (r @ T[0, :3]) + T[0, 3]
+                    ly = zc * (r @ T[1, :3]) + T[1, 3]
+                    hit = np.isfinite(zc) & (zc > 0.2) & (zc < 6) & (np.abs(lx) < hh[0] - 0.05) & (np.abs(ly) < hh[1] - 0.05) & (d > 0)
+                    all_n[k] += hit.sum()
+                    near_n[k] += (hit & (np.abs(d - zc) < 0.05)).sum()
+            share = near_n / np.maximum(all_n, 1)
+            for k, (sh, n) in enumerate(zip(share, all_n)):
+                print(f'pane {k}: {sh:.2f} of {int(n)} LiDAR returns at the glass -> {"frosted, cut" if sh > a.frosted else "clear, kept"}', flush=True)
+            panes = [p_ for p_, sh in zip(panes, share) if sh > a.frosted]
+        print(f'glass: {len(panes)} RoomPlan windows cut', flush=True)
+    vbg = o3d.t.geometry.VoxelBlockGrid(attr_names=('tsdf', 'weight'), attr_dtypes=(o3c.float32, o3c.float32),
+                                        attr_channels=((1), (1)), voxel_size=a.voxel, block_resolution=16,
+                                        block_count=400000, device=dev)
+    seen_through = None
+    if a.consistency:
+        import torch
+        from .shell import consistency, load_depths
+        D = load_depths(a.capture, depth_dir=a.depth_dir)
+        keep, _ = consistency(D, c2w, K960)
+        seen_through = (D > 0) & ~keep               # glass and mirror pixels are not judged here (masks, panes)
+        del D, keep
+        torch.cuda.empty_cache()
+        print(f'consistency: {seen_through.sum():,} LiDAR returns seen through by other views, dropped', flush=True)
+    only = None
+    if a.session:
+        src_ = Path(json.loads((bundle.parent / 'scene.json').read_text())['source'])
+        only = {k for k, r in enumerate(json.loads((src_ / 'poses.json').read_text())) if r.get('session') == a.session}
+        print(f'session {a.session}: {len(only)} frames', flush=True)
+    skip = set(json.loads(Path(a.skip).read_text())['bad']) if a.skip else set()
+    if skip:
+        print(f'{len(skip)} frames left out ({a.skip})', flush=True)
+    for i, row in enumerate(rows):
+        if (only is not None and i not in only) or i in skip:
+            continue
+        dp, cp = (bundle / a.depth_dir / f'{i:06d}.png', bundle / f'{a.depth_dir}_conf' / f'{i:06d}.png') if a.depth_dir\
+            else (bundle / row['depth'], bundle / row['confidence'])
+        d = cv2.imread(str(dp), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+        cf = cv2.imread(str(cp), cv2.IMREAD_UNCHANGED)
+        d[(cf < a.confidence) | (d < 0.2) | (d > 6)] = 0
+        if seen_through is not None:
+            d[seen_through[i]] = 0
+        if a.median:                                 # LiDAR scan noise: median over valid neighbours keeps edges
+            dm = cv2.medianBlur(d, a.median) if a.median <= 5 else d
+            d = np.where(d > 0, np.where(dm > 0, dm, d), 0).astype(np.float32)
+        if a.edge:                                   # a LiDAR pixel on a depth edge mixes both sides: drop it
+            valid = d > 0
+            near = cv2.erode(np.where(valid, d, np.inf).astype(np.float32), np.ones((3, 3), np.uint8))
+            far = cv2.dilate(d, np.ones((3, 3), np.uint8))
+            d[valid & (far - near > 0.03 + 0.05 * d)] = 0
+        if masks is not None and (masks / f'{i:04d}.png').exists():
+            m = cv2.resize(cv2.imread(str(masks / f'{i:04d}.png'), 0), (d.shape[1], d.shape[0]), interpolation=cv2.INTER_NEAREST)
+            drop = m > 127
+            if a.keep_above > 0 and drop.any():
+                s_ = d.shape[1] / 960.0
+                yy, xx = np.nonzero(drop & (d > 0))
+                dd = d[yy, xx]
+                x = ((xx + 0.5) / s_ - 0.5 - K960[i][0, 2]) / K960[i][0, 0] * dd
+                y = ((yy + 0.5) / s_ - 0.5 - K960[i][1, 2]) / K960[i][1, 1] * dd
+                wz = (np.stack([x, y, dd], 1) @ c2w[i][:3, :3].T + c2w[i][:3, 3])[:, 2]
+                keep = wz > floor + a.keep_above
+                drop[yy[keep], xx[keep]] = False
+            d[drop] = 0
+        if panes:                                    # glass: cut rays at the pane, fill rays that got nothing back
+            s_ = d.shape[1] / 960.0
+            yy, xx = np.mgrid[0:d.shape[0], 0:d.shape[1]]
+            r = np.stack([((xx + 0.5) / s_ - 0.5 - K960[i][0, 2]) / K960[i][0, 0],
+                          ((yy + 0.5) / s_ - 0.5 - K960[i][1, 2]) / K960[i][1, 1], np.ones(d.shape)], -1)
+            for Tw, hh in panes:
+                T = Tw @ c2w[i]                                       # camera -> pane frame (x along, y up, z normal)
+                den = r @ T[2, :3]
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    zc = -T[2, 3] / den                               # camera depth where the ray meets the pane plane
+                lx = zc * (r @ T[0, :3]) + T[0, 3]
+                ly = zc * (r @ T[1, :3]) + T[1, 3]
+                hit = np.isfinite(zc) & (zc > 0.2) & (zc < 6) & (np.abs(lx) < hh[0] - 0.02) & (np.abs(ly) < hh[1] - 0.02)
+                cut = hit & ((d == 0) | (d > zc + 0.03))
+                d[cut] = zc[cut].astype(np.float32)
+        if (d > 0).sum() < 200:                      # everything masked: Open3D aborts on a frame that touches no block
+            continue
+        s = d.shape[1] / 960.0                                       # depth K = 960x720 K scaled to the depth map
+        K = K960[i].copy()
+        K[0, 0], K[1, 1] = K[0, 0] * s, K[1, 1] * s
+        K[0, 2], K[1, 2] = (K[0, 2] + 0.5) * s - 0.5, (K[1, 2] + 0.5) * s - 0.5
+        depth = o3d.t.geometry.Image(o3c.Tensor(d, device=dev))
+        intr = o3c.Tensor(K, o3c.float64)
+        extr = o3c.Tensor(np.linalg.inv(c2w[i]), o3c.float64)
+        coords = vbg.compute_unique_block_coordinates(depth, intr, extr, 1.0, 6.0, a.trunc)
+        vbg.integrate(coords, depth, intr, extr, 1.0, 6.0, a.trunc)
+        if i % 200 == 0:
+            print(f'integrated {i}/{len(rows)}  {time.time() - t0:.0f}s', flush=True)
+    mesh = vbg.extract_triangle_mesh(weight_threshold=a.min_weight).to_legacy()
+    # marching cubes never makes an edge longer than ~1.7 voxels; longer ones are needles from block borders
+    tv, tf = np.asarray(mesh.vertices), np.asarray(mesh.triangles)
+    e = np.stack([np.linalg.norm(tv[tf[:, i]] - tv[tf[:, (i + 1) % 3]], axis=1) for i in range(3)], 1).max(1)
+    mesh.remove_triangles_by_mask(e > 3 * a.voxel)
+    print(f'needle triangles removed: {int((e > 3 * a.voxel).sum())}', flush=True)
+    tri_clusters, sizes, _ = mesh.cluster_connected_triangles()
+    tri_clusters, sizes = np.asarray(tri_clusters), np.asarray(sizes)
+    mesh.remove_triangles_by_mask(sizes[tri_clusters] < a.smallest)
+    mesh.remove_unreferenced_vertices()
+    mesh.remove_degenerate_triangles()
+    if a.taubin:
+        mesh = mesh.filter_smooth_taubin(number_of_iterations=a.taubin)
+    v, f = np.asarray(mesh.vertices), np.asarray(mesh.triangles)
+    out = WEB / a.capture / (a.out or f'tsdf{int(round(a.voxel * 1000))}mm.glb')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_glb(out, v, f, np.full((len(v), 3), 180.0))
+    print(f'wrote {out}: {len(f)} triangles, {len(v)} vertices  {time.time() - t0:.0f}s')
+
+
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu}
 
 
 def main():
