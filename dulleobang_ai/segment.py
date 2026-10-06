@@ -572,7 +572,50 @@ def main_segment_things_sam3():
     print(f'things: {[(thing["name"], len(thing["photos"]), thing["cells"]) for thing in things]}, in {len(masks)} of {len(paths)} photos')
 
 
-COMMANDS = {'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3}
+WORDS_segment_glass_sam3 = ['window', 'glass door', 'glass wall', 'glass']
+MIRROR_WORDS = ['mirror']
+def save(path, image):
+    """Written beside and moved into place: the shell stage (run_mesh_fast.sh runs it alongside) reads the masks of an"""
+    part = path.with_suffix('.part')
+    part.write_bytes(cv2.imencode('.png', image)[1].tobytes())
+    os.replace(part, path)
+def main_segment_glass_sam3():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--scene', type=Path, required=True)
+    parser.add_argument('--model', default='facebook/sam3')
+    parser.add_argument('--det-thresh', type=float, default=0.4)
+    parser.add_argument('--dilate', type=int, default=7, help='px of the upright photo; the LiDAR beside a frame edge is mixed')
+    args = parser.parse_args()
+    transforms = json.loads((args.scene / 'transforms.json').read_text())
+    turns = transforms['upright_turns']
+    output = args.scene / 'masks_sam3' / 'glass'
+    output.mkdir(parents=True, exist_ok=True)
+    mirrors = args.scene / 'masks_sam3' / 'mirror'
+    mirrors.mkdir(parents=True, exist_ok=True)
+    every = int(os.environ.get('MESH_PHOTO_EVERY', '1'))                      # as segment_furniture_sam3.py
+    selected = list(range(0, len(transforms['frames']), every))
+    paths = [args.scene / transforms['frames'][index]['file_path'] for index in selected]
+    started, rows = time.perf_counter(), []
+    for index, found in ((selected[j], found) for j, found in detections_image(args, WORDS_segment_glass_sam3 + MIRROR_WORDS, paths)):
+        glass = np.zeros((transforms['h'], transforms['w']), bool)
+        mirror = np.zeros_like(glass)
+        for _, word, score, mask in found:
+            glass |= mask
+            if word in MIRROR_WORDS:
+                mirror |= mask
+        mirror = cv2.dilate(mirror.astype(np.uint8), np.ones((args.dilate, args.dilate), np.uint8)) > 0
+        save(mirrors / f'{index:04d}.png',
+                    cv2.resize(np.ascontiguousarray(np.rot90(mirror.astype(np.uint8) * 255, turns)), (960, 720), interpolation=cv2.INTER_NEAREST))
+        glass = cv2.dilate(glass.astype(np.uint8), np.ones((args.dilate, args.dilate), np.uint8)) > 0
+        sensor = cv2.resize(np.ascontiguousarray(np.rot90(glass.astype(np.uint8) * 255, turns)), (960, 720), interpolation=cv2.INTER_NEAREST)
+        save(output / f'{index:04d}.png', sensor)
+        rows.append(dict(photo=index, share=round(float(glass.mean()), 4), mirror=round(float(mirror.mean()), 4), found=[(word, round(score, 3)) for _, word, score, _ in found]))
+    (args.scene / 'masks_sam3' / 'glass.json').write_text(json.dumps(dict(words=WORDS_segment_glass_sam3 + MIRROR_WORDS, threshold=args.det_thresh, seconds=round(time.perf_counter() - started, 1),
+                                                                     photos=rows), indent=1))
+    print(f"{len(rows)} photos, glass in {sum(row['share'] > 0 for row in rows)} of them, mean share {np.mean([row['share'] for row in rows]):.3f} -> {output}")
+
+
+COMMANDS = {'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
 
 
 def main():

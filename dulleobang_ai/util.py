@@ -76,6 +76,8 @@ def chunks(path):
 
 
 
+
+
 DARK, CLOSE_DEPTH = 40, 0.35   # junk(): mean luma (0-255) under which, median LiDAR (m) under which a photo shows nothing of the room
 def junk(capture):
     """Photos that show nothing of the room and still pass every depth test: one nearly black (a finger over the lens:
