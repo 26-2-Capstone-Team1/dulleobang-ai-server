@@ -2,6 +2,7 @@
 texture atlases, glass and fill helpers, fixture shapes, photo selection and the built-in fixture list.
 """
 from pathlib import Path
+import collections
 import json
 import os
 import struct
@@ -72,6 +73,222 @@ def chunks(path):
     length = struct.unpack_from('<I', data, 12)[0]
     size = struct.unpack_from('<I', data, 20 + length)[0] if len(data) >= 28 + length else 0
     return data, json.loads(data[20:20 + length]), data[28 + length:28 + length + size]
+def stored(document, binary, index):
+    """An accessor's elements as the buffer stores them (count x width, its own dtype; a view's stride followed)."""
+    item = document['accessors'][index]
+    view = document['bufferViews'][item['bufferView']]
+    dtype, width = np.dtype(KINDS[item['componentType']]), WIDTHS[item['type']]
+    stride = view.get('byteStride', dtype.itemsize * width)
+    start = view.get('byteOffset', 0) + item.get('byteOffset', 0)
+    raw = np.frombuffer(binary, np.uint8, stride * (item['count'] - 1) + dtype.itemsize * width, start)
+    rows = np.lib.stride_tricks.as_strided(raw, (item['count'], dtype.itemsize * width), (stride, 1))
+    return rows.copy().view(dtype).reshape(item['count'], width)
+def read_triangles(path):
+    """World-space triangles [N, 3, 3] of every mesh in any GLB (node matrices / TRS applied; e.g. the room shell)."""
+    _, document, binary = chunks(path)
+
+    def accessor(index):
+        return stored(document, binary, index)
+
+    def local(node):
+        if 'matrix' in node:
+            return np.array(node['matrix'], dtype=np.float64).reshape(4, 4).T
+        x, y, z, w = node.get('rotation', [0, 0, 0, 1])
+        rotation = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                             [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                             [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        matrix = np.eye(4)
+        matrix[:3, :3] = rotation * np.array(node.get('scale', [1, 1, 1]))
+        matrix[:3, 3] = node.get('translation', [0, 0, 0])
+        return matrix
+
+    triangles = []
+
+    def walk(index, parent):
+        node = document['nodes'][index]
+        matrix = parent @ local(node)
+        if 'mesh' in node:
+            for primitive in document['meshes'][node['mesh']]['primitives']:
+                points = accessor(primitive['attributes']['POSITION']).astype(np.float64) @ matrix[:3, :3].T + matrix[:3, 3]
+                order = accessor(primitive['indices']).reshape(-1, 3) if 'indices' in primitive else np.arange(len(points)).reshape(-1, 3)
+                triangles.append(points[order])
+        for child in node.get('children', []):
+            walk(child, matrix)
+
+    for root in document['scenes'][document.get('scene', 0)]['nodes']:
+        walk(root, np.eye(4))
+    return np.concatenate(triangles)
+def no_mipmaps(path):
+    """Every texture of a GLB sampled without mipmaps (magnification and minification LINEAR, edges clamped), in place.
+    trimesh writes no samplers, and a viewer's default mipmaps average an atlas's per-triangle squares into one another:"""
+    data = open(path, 'rb').read()
+    length = struct.unpack_from('<I', data, 12)[0]
+    document = json.loads(data[20:20 + length])
+    if not document.get('textures'):
+        return 0
+    document['samplers'] = [dict(magFilter=9729, minFilter=9729, wrapS=33071, wrapT=33071)]
+    for texture in document['textures']:
+        texture['sampler'] = 0
+    text = json.dumps(document, separators=(',', ':')).encode()
+    text += b' ' * (-len(text) % 4)
+    binary = data[20 + length:]                              # the BIN chunk as it was (its own header included)
+    with open(path, 'wb') as stream:
+        stream.write(struct.pack('<III', 0x46546C67, 2, 12 + 8 + len(text) + len(binary)) + struct.pack('<II', len(text), 0x4E4F534A) + text + binary)
+    return len(document['textures'])
+def unlit_textures(path):
+    """Every material of a GLB with a base colour texture marked KHR_materials_unlit (in extensionsUsed, not required:
+    a viewer without it falls back to the PBR values), in place: the photos already hold the room's light, as
+    write_textured_glb and write_textured_pages say, and trimesh drops the extension when it writes a scene again
+    (rooms and the pieces cut from the scan). Vertex-coloured materials are left as they are.
+    Returns the materials marked now."""
+    data = open(path, 'rb').read()
+    length = struct.unpack_from('<I', data, 12)[0]
+    document = json.loads(data[20:20 + length])
+    marked = 0
+    for material in document.get('materials', []):
+        if 'baseColorTexture' in material.get('pbrMetallicRoughness', {}) and 'KHR_materials_unlit' not in material.get('extensions', {}):
+            material.setdefault('extensions', {})['KHR_materials_unlit'] = {}
+            marked += 1
+    if not marked:
+        return 0
+    if 'KHR_materials_unlit' not in document.setdefault('extensionsUsed', []):
+        document['extensionsUsed'].append('KHR_materials_unlit')
+    text = json.dumps(document, separators=(',', ':')).encode()
+    text += b' ' * (-len(text) % 4)
+    binary = data[20 + length:]                              # the BIN chunk as it was (its own header included)
+    with open(path, 'wb') as stream:
+        stream.write(struct.pack('<III', 0x46546C67, 2, 12 + 8 + len(text) + len(binary)) + struct.pack('<II', len(text), 0x4E4F534A) + text + binary)
+    return marked
+def compact_geometry(path, tolerance=1e-6):
+    """A GLB's vertex data made smaller in place, within core glTF 2.0 - no extension, nothing a viewer has to add:
+      - a TEXCOORD_n of float32 that stays within [0, 1] (`tolerance` past either end clamped) becomes unsigned short
+        normalised, 4 bytes a corner instead of 8 (the largest change 1/131070 of the image: a 16th of a texel on
+        the 8184-texel pages of a high-resolution room); one that runs further out (the shells' walls reach 1.0035)
+        stays float
+      - a primitive whose corners are its vertices one for one - the atlas's per-triangle squares give every triangle
+        three vertices of its own, so pointmesh_texture.py's pages are triangle soups - or that would be smaller so,
+        loses its indices and is drawn as it lies (WebGL's drawArrays); one that shares an accessor with another
+        (trimesh writes equal arrays once: the pictures' quads share their texture coordinates and indices) keeps them
+      - the indices that stay are unsigned short where none reaches 65535 (glTF keeps that value out of them)
+    POSITION stays float32 as it was (quantised positions need KHR_mesh_quantization and a node transform, and the
+    and the images are the file's, an accessor shared is written once. A file of another layout (more than one buffer,
+    sparse accessors, accessors no primitive reads or that serve as both an attribute and indices, extensions on a
+    primitive, a node or a buffer view, morph targets, skins, animations) is left as it is, and so is a file that would
+    not come out smaller. Returns (bytes before, bytes after, primitives drawn without indices, texture coordinate
+    accessors made unsigned short)."""
+    data, document, binary = chunks(path)
+    primitives = [primitive for mesh in document.get('meshes', []) for primitive in mesh['primitives']]
+    attributes = [index for primitive in primitives for index in primitive['attributes'].values()]
+    indices = [primitive['indices'] for primitive in primitives if 'indices' in primitive]
+    views, accessors = document.get('bufferViews', []), document.get('accessors', [])
+    if (len(document.get('buffers', [])) != 1 or any(view.get('buffer', 0) != 0 or 'extensions' in view for view in views)
+            or set(attributes) | set(indices) != set(range(len(accessors))) or set(attributes) & set(indices)
+            or any('sparse' in item or 'bufferView' not in item for item in accessors)
+            or any(primitive.get('extensions') or primitive.get('targets') for primitive in primitives)
+            or any('extensions' in node for node in document.get('nodes', [])) or 'skins' in document or 'animations' in document):
+        return len(data), len(data), 0, 0
+    readers = collections.Counter(attributes + indices)
+    blobs, new_views, new_accessors, kept = [], [], [], {}
+    for image in document.get('images', []):            # the images first, byte for byte
+        if 'bufferView' in image:
+            if image['bufferView'] not in kept:
+                view = views[image['bufferView']]
+                start = view.get('byteOffset', 0)
+                blobs.append(binary[start:start + view['byteLength']])
+                new_views.append(dict(buffer=0, byteLength=view['byteLength']))
+                kept[image['bufferView']] = len(new_views) - 1
+            image['bufferView'] = kept[image['bufferView']]
+
+    def add(values, component, kind, target, normalized=False, bounds=False):
+        values = np.ascontiguousarray(values)
+        element = values.dtype.itemsize * values.shape[1]
+        stride = element + (-element % 4) if target == 34962 else element      # a vertex attribute's elements 4-byte aligned
+        rows = values.view(np.uint8).reshape(len(values), element)
+        if stride != element:
+            rows = np.concatenate([rows, np.zeros((len(values), stride - element), np.uint8)], 1)
+        blobs.append(rows.tobytes())
+        new_views.append(dict(buffer=0, byteLength=len(blobs[-1]), target=target, **({'byteStride': stride} if stride != element else {})))
+        accessor = dict(bufferView=len(new_views) - 1, componentType=component, count=len(values), type=kind,
+                        **({'normalized': True} if normalized else {}))
+        if bounds:
+            accessor['min'], accessor['max'] = values.min(0).tolist(), values.max(0).tolist()
+        new_accessors.append(accessor)
+        return len(new_accessors) - 1
+
+    coded, written, counts = {}, {}, dict(soups=0, short=0)
+
+    def code(name, index):
+        """Attribute accessor `index` as it will be stored: (values, componentType, normalised, its accessor)."""
+        if index in coded:
+            return coded[index]
+        values, item = stored(document, binary, index), accessors[index]
+        component, normalized = item['componentType'], bool(item.get('normalized'))
+        if (name.startswith('TEXCOORD_') and component == 5126 and not normalized
+                and float(values.min()) >= -tolerance and float(values.max()) <= 1 + tolerance):
+            values, component, normalized = np.round(np.clip(values.astype(np.float64), 0, 1) * 65535).astype('<u2'), 5123, True
+            counts['short'] += 1
+        if readers[index] > 1:
+            coded[index] = (values, component, normalized, item)
+        return values, component, normalized, item
+
+    for primitive in primitives:
+        given = {name: code(name, index) for name, index in primitive['attributes'].items()}
+        order = stored(document, binary, primitive['indices']).ravel().astype(np.int64) if 'indices' in primitive else None
+        alone = all(readers[index] == 1 for index in [*primitive['attributes'].values(), *([primitive['indices']] if 'indices' in primitive else [])])
+        count = len(next(iter(given.values()))[0])
+        element = sum(-(-values.dtype.itemsize * values.shape[1] // 4) * 4 for values, *_ in given.values())
+        small = order is not None and int(order.max(initial=0)) < 65535
+        soup = alone and order is not None and len(order) * element <= count * element + len(order) * (2 if small else 4)
+        for name, index in list(primitive['attributes'].items()):
+            values, component, normalized, item = given[name]
+            bounds = name == 'POSITION' or 'min' in item
+            if soup:
+                primitive['attributes'][name] = add(values[order], component, item['type'], 34962, normalized, bounds)
+            else:
+                if index not in written:
+                    written[index] = add(values, component, item['type'], 34962, normalized, bounds)
+                primitive['attributes'][name] = written[index]
+        if soup:
+            primitive.pop('indices')
+            counts['soups'] += 1
+        elif order is not None:
+            if primitive['indices'] not in written:
+                written[primitive['indices']] = add(order.astype('<u2' if small else '<u4').reshape(-1, 1), 5123 if small else 5125, 'SCALAR', 34963)
+            primitive['indices'] = written[primitive['indices']]
+    out = bytearray()
+    for view, blob in zip(new_views, blobs):
+        out += b'\0' * (-len(out) % 4)
+        view['byteOffset'] = len(out)
+        out += blob
+    out += b'\0' * (-len(out) % 4)
+    document['bufferViews'], document['accessors'] = new_views, new_accessors
+    document['buffers'] = [dict(byteLength=len(out))]
+    text = json.dumps(document, separators=(',', ':')).encode()
+    text += b' ' * (-len(text) % 4)
+    total = 12 + 8 + len(text) + 8 + len(out)
+    if total >= len(data):
+        return len(data), len(data), 0, 0
+    with open(path, 'wb') as stream:
+        stream.write(struct.pack('<III', 0x46546C67, 2, total) + struct.pack('<II', len(text), 0x4E4F534A) + text
+                     + struct.pack('<II', len(out), 0x004E4942) + bytes(out))
+    return len(data), total, counts['soups'], counts['short']
+def read_corners(path, attribute='TEXCOORD_0'):
+    """`attribute` of every primitive corner by corner (its indices followed, the primitives in their meshes' order;
+    None where a primitive has none), decoded: a normalised integer back to [0, 1] (signed: [-1, 1]). Two files of
+    the same meshes compare so whatever their layout (export_space.py's self-check of compact_geometry)."""
+    _, document, binary = chunks(path)
+    corners = []
+    for primitive in (primitive for mesh in document.get('meshes', []) for primitive in mesh['primitives']):
+        if attribute not in primitive['attributes']:
+            corners.append(None)
+            continue
+        index = primitive['attributes'][attribute]
+        item = document['accessors'][index]
+        values = stored(document, binary, index).astype(np.float64)
+        if item.get('normalized'):
+            values = np.maximum(values / UNIT[item['componentType']], -1)
+        corners.append(values[stored(document, binary, primitive['indices']).ravel()] if 'indices' in primitive else values)
+    return corners
 
 
 
