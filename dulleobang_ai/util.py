@@ -345,6 +345,41 @@ def skipped(least=None, capture=None):
 FIXTURES = {'sink', 'stove', 'oven', 'dishwasher', 'toilet', 'bathtub', 'fireplace', 'stairs'}
 FREE = {'toilet', 'sink'}     # fixtures SAM 3D makes whole all the same: a toilet, a basin on the wall; a sink in a worktop (a piece under
 HANGS, PANEL = 0.9, 0.06      # metres above the floor from which a piece counts as hung on the wall; thinner than this is a door leaf or a mirror
+def built_in(instances, floor):
+    """{name: reason (Korean, shown in the viewer)} for the pieces of `instances` (transforms.json of the scene) that
+    are part of the room: fixtures, what hangs on a wall (a television does too, but is furniture), thin panels, and
+    whatever a fixture sits in or on (the cabinet under a sink, the washing machine under a hob)."""
+    fixed, boxes = {}, {}
+    for instance in instances:
+        name, size, box = instance['file_identifier'], np.array(instance['gt_scales']), np.array(instance['obj_pose_world'])
+        boxes[name] = (box, size, instance['category'])
+        if instance['category'] in FIXTURES and instance['category'] not in FREE:
+            fixed[name] = '설비'
+        elif instance['category'] not in ('television', 'item') and box[2, 3] - size[1] / 2 - floor > HANGS:   # a suitcase on a wardrobe hangs on nothing
+            fixed[name] = '벽에 달린 것'
+        elif instance['category'] not in ('television', 'item') and size.min() < PANEL:
+            fixed[name] = '얇은 판 (문짝·거울)'
+    for name, (box, size, category) in boxes.items():       # a sink with a piece under it is the worktop's
+        if category != 'sink' or name in fixed:
+            continue
+        for other, (below, extent, _) in boxes.items():
+            local = (box[:3, 3] - below[:3, 3]) @ below[:3, :3]
+            if other != name and abs(local[0]) <= extent[0] / 2 + 0.05 and abs(local[2]) <= extent[2] / 2 + 0.05 and local[1] > 0:
+                fixed[name] = '조리대에 붙은 싱크'
+                break
+    for name, (box, size, _) in boxes.items():
+        if name in fixed:
+            continue
+        for other, (fixture, extent, category) in boxes.items():
+            if other == name or category not in FIXTURES or other not in fixed:   # what a fixture left in the room holds
+                continue
+            local = (fixture[:3, 3] - box[:3, 3]) @ box[:3, :3]              # the fixture's centre in this piece's box axes
+            over = abs(local[0]) <= size[0] / 2 + 0.05 and abs(local[2]) <= size[2] / 2 + 0.05
+            touching = local[1] - extent[1] / 2 <= size[1] / 2 + 0.15 and local[1] + extent[1] / 2 >= -size[1] / 2
+            if over and touching:
+                fixed[name] = f"{other.rsplit('_', 1)[0]} 설비가 붙어 있음"
+                break
+    return fixed
 
 
 COMMANDS = {}
