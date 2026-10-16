@@ -15,7 +15,7 @@ from PIL import Image
 import cv2
 import numpy as np
 
-from .scene import OPENGL, Capture, fit_room, turn_camera, upright_turns
+from .scene import OPENGL, Capture, fit_room, turn_camera, upright_turns, box_fit
 from .util import built_in
 
 
@@ -448,7 +448,192 @@ def main_sam3d_scene():
     print(f'{done}/{len(entries)} pieces prepared for SAM 3D -> {args.output}')
 
 
-COMMANDS = {'sam3d_scene': main_sam3d_scene}
+POSES = dict(model='result_merged_scene.glb', optimized='result_merged_scene_optimized.glb', grounded='result_grounded.glb')
+class ByPass(list):
+    """transforms.json's instances in their order, but `instances[n]` is the one whose pass_index is n: a list position
+    and a pass_index part ways once a piece is added (item_masks.py: a clock RoomPlan missed) or two RoomPlan boxes of one
+    thing are merged (a lectern), and indexing by position then reads another piece or runs off the end."""
+    def __init__(self, items):
+        super().__init__(items)
+        self._by = {item['pass_index']: item for item in items}
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            return self._by[int(key)]
+        return super().__getitem__(key)
+def posed_mesh(path, to_world):
+    """The mesh inside one of the fork's GLBs (whatever has faces; the scene's points are left behind), in the world."""
+    import trimesh
+    scene = trimesh.load(path, force='scene', process=False)
+    parts = []
+    for node in scene.graph.nodes_geometry:
+        transform, key = scene.graph[node]
+        geometry = scene.geometry[key]
+        if isinstance(geometry, trimesh.Trimesh) and len(geometry.faces):
+            part = geometry.copy()
+            part.apply_transform(to_world @ transform)
+            parts.append(part)
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else trimesh.util.concatenate(parts)
+def measured_points(work, entry, erode=5, cut=None):
+    """LiDAR points under the piece's masks in its chosen photos, in the world: what was actually measured of it.
+    A few pixels along each mask's edge are left out; there LiDAR mixes the piece with what is behind it. `cut`: per
+    photo a mask in the photo's orientation, any size (or None), of pixels to leave out as well - the jacket a chair's
+    masks include."""
+    data = np.load(work / 'da3' / entry['scene'] / 'da3_output.npz')
+    first = np.array(entry['camera0_to_world'])
+    cloud = []
+    for order, (points, extrinsic) in enumerate(zip(data['pointmaps_sam3d'], data['extrinsics'])):
+        mask = np.asarray(Image.open(work / 'scenes' / entry['scene'] / 'object' / f'{order}.png'))[..., 3]
+        mask = cv2.resize(mask, points.shape[:0:-1], interpolation=cv2.INTER_NEAREST)
+        mask = cv2.erode(mask, np.ones((erode, erode), np.uint8)) > 0
+        if cut is not None and order < len(cut) and cut[order] is not None:
+            mask &= cv2.resize(cut[order].astype(np.uint8), points.shape[:0:-1], interpolation=cv2.INTER_NEAREST) == 0
+        local = points[:, mask].T
+        to_world = first @ np.linalg.inv(extrinsic)
+        cloud.append(local[np.isfinite(local[:, 2])] @ to_world[:3, :3].T + to_world[:3, 3])
+    cloud = np.concatenate(cloud)
+    return cloud[np.random.default_rng(0).choice(len(cloud), min(len(cloud), 50000), replace=False)]   # plenty for a median
+def caster(mesh):
+    """Open3D's CPU ray caster on a mesh: exact distances to its surface and views of it without a GPU."""
+    import open3d as o3d
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(np.asarray(mesh.vertices, np.float32)), o3d.core.Tensor(np.asarray(mesh.faces, np.uint32)))
+    return scene
+def measure(mesh, instance, cloud):
+    """A mesh against the two things known about the piece: its RoomPlan box (extent ratio per box axis, centre offset
+    in metres, and the same fits/does-not-fit verdict as `mesh_pipeline.py compose`) and the LiDAR points measured on
+    it (median distance from those points to the mesh surface, and the share of them within 3 cm)."""
+    import open3d as o3d
+    _, ratio, offset = box_fit(np.asarray(mesh.vertices), instance)
+    limit = np.maximum(0.12, 0.2 * np.array(instance['gt_scales']))
+    distance = caster(mesh).compute_distance(o3d.core.Tensor(cloud.astype(np.float32))).numpy() if len(cloud) else np.array([np.nan])
+    return dict(extent_ratio=ratio.round(2).tolist(), centre_offset_m=offset.round(3).tolist(),
+                fits_box=bool(((ratio > 0.75) & (ratio < 1.3) & (np.abs(offset) < limit)).all()),
+                lidar_median_m=round(float(np.median(distance)), 3), lidar_within_3cm=round(float((distance < 0.03).mean()), 3),
+                faces=int(len(mesh.faces)))
+def shade(mesh, k, pose, width, height):
+    """A mesh as one photo's camera sees it (CPU ray casting): brightness by how squarely each surface faces the
+    camera, 0 where the mesh is not in the way."""
+    import open3d as o3d
+    rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(o3d.core.Tensor(k), o3d.core.Tensor(np.linalg.inv(pose)), width, height)
+    hit = caster(mesh).cast_rays(rays)
+    direction = rays.numpy()[..., 3:]
+    facing = np.abs((hit['primitive_normals'].numpy() * direction).sum(-1)) / np.linalg.norm(direction, axis=-1)
+    return np.where(np.isfinite(hit['t_hit'].numpy()), 0.3 + 0.7 * facing, 0)
+def panel(photo, mask, instance, k, pose, mesh, label):
+    """One photo with the piece's mask outline (red), its RoomPlan box (yellow) and, if given, a mesh drawn over it."""
+    picture = photo.copy()
+    height, width = picture.shape[:2]
+    if mesh is not None:
+        light = shade(mesh, k, pose, width, height)[..., None]
+        picture = np.where(light > 0, picture * 0.3 + np.array([70, 215, 255]) * light * 0.7, picture).astype(np.uint8)
+    outline, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cv2.drawContours(picture, outline, -1, (255, 40, 40), 2)
+    box, size = np.array(instance['obj_pose_world']), np.array(instance['gt_scales'])
+    corners = np.array([(x, y, z) for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]) * size @ box[:3, :3].T + box[:3, 3]
+    local = (corners - pose[:3, 3]) @ pose[:3, :3]
+    for a in range(8):
+        for b in range(a + 1, 8):
+            start, end = local[a], local[b]
+            if bin(a ^ b).count('1') != 1 or max(start[2], end[2]) < 0.05:
+                continue
+            if min(start[2], end[2]) < 0.05:                    # cut the edge where it passes behind the camera
+                near, far = (start, end) if start[2] < end[2] else (end, start)
+                cut = far + (near - far) * (far[2] - 0.05) / (far[2] - near[2])
+                start, end = far, cut
+            ends = [(point[:2] / point[2] * [k[0, 0], k[1, 1]] + k[:2, 2]).clip(-10000, 10000) for point in (start, end)]
+            cv2.line(picture, tuple(int(value) for value in ends[0]), tuple(int(value) for value in ends[1]), (255, 230, 0), 2)
+    cv2.rectangle(picture, (0, 0), (width, 30), (0, 0, 0), -1)
+    cv2.putText(picture, label, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+    return picture
+def main_sam3d_world():
+    import trimesh
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--work', type=Path, required=True, help='<capture>_mesh/sam3d (views.json, runs.json)')
+    parser.add_argument('--scene', type=Path, required=True, help='<capture>_mesh/ws_scene')
+    parser.add_argument('--recon', type=Path, required=True, help='output: objNN/mesh_world.glb per piece')
+    parser.add_argument('--pose', choices=list(POSES), default='model', help='which of the fork\'s poses is exported')
+    parser.add_argument('--compare', type=Path, help='meshes these replace (objNN/mesh_world.glb), measured the same way')
+    parser.add_argument('--compare-name', default='WorldSculpt')
+    parser.add_argument('--report', type=Path, required=True, help='output: measurements of every piece as JSON')
+    parser.add_argument('--overlays', type=Path, required=True, help='output folder: each exported mesh drawn into two photos')
+    args = parser.parse_args()
+    prepared = json.loads((args.work / 'views.json').read_text())
+    runs = json.loads((args.work / 'runs.json').read_text()) if (args.work / 'runs.json').is_file() else {}
+    transforms = json.loads((args.scene / 'transforms.json').read_text())
+    to_world = np.linalg.inv(np.array(prepared['world_to_aligned']))
+    k = np.array([[transforms['fl_x'], 0, transforms['cx']], [0, transforms['fl_y'], transforms['cy']], [0, 0, 1]])
+    half = k.copy()                                             # overlays are drawn at half the photo's size
+    half[:2] *= 0.5
+    half[:2, 2] = (k[:2, 2] + 0.5) * 0.5 - 0.5
+    args.overlays.mkdir(parents=True, exist_ok=True)
+    report = dict(pose=args.pose, compare=args.compare_name if args.compare else None, objects=[])
+    for entry in prepared['objects']:
+        instance = ByPass(transforms['instances'])[entry['pass_index']]
+        row = dict(scene=entry['scene'], name=entry['name'], category=entry['category'], box_m=np.round(instance['gt_scales'], 2).tolist(),
+                   photos_with_mask=entry['photos_with_mask'], frames=entry.get('frames', []))
+        report['objects'].append(row)
+        if 'skipped' in entry:
+            row['status'] = f"not prepared: {entry['skipped']}"
+            continue
+        cloud = measured_points(args.work, entry)
+        row['lidar_points'] = int(len(cloud))
+        other = None
+        if args.compare and (args.compare / entry['scene'] / 'mesh_world.glb').is_file():
+            other = trimesh.load(args.compare / entry['scene'] / 'mesh_world.glb', force='mesh', process=False)
+            row[args.compare_name] = measure(other, instance, cloud)
+        run = runs.get(entry['scene'], {})
+        row.update({key: run[key] for key in ('seconds', 'peak_allocated_gib', 'error') if key in run})
+        meshes = {}
+        for pose, file in POSES.items():
+            path = Path(run.get('output', '')) / file
+            if run.get('output') and path.is_file():
+                meshes[pose] = posed_mesh(path, to_world)
+                if meshes[pose] is not None:
+                    row[pose] = measure(meshes[pose], instance, cloud)
+        mesh = meshes.get(args.pose)
+        if mesh is None:
+            row['status'] = 'not reconstructed' if not run else f"no {args.pose} pose in {run.get('output', 'the run')}"
+            continue
+        target = args.recon / entry['scene'] / 'mesh_world.glb'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        mesh.export(target)
+        row.update(status='ok', mesh=str(target), coloured=mesh.visual.kind, overlays=[])
+        # two photos: the reference view and the chosen view that looks from the most different direction
+        far = max(range(len(entry['views'])), key=lambda order: entry['views'][order]['degrees_from_reference'])
+        for order in dict.fromkeys([0, far]):
+            frame = entry['frames'][order]
+            photo = cv2.resize(np.asarray(Image.open(args.scene / 'images' / f'{frame:04d}.jpg').convert('RGB')), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            mask = cv2.resize(np.asarray(Image.open(args.work / 'scenes' / entry['scene'] / 'object' / f'{order}.png'))[..., 3], photo.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+            pose = np.array(transforms['frames'][frame]['transform_matrix']) @ OPENGL
+            panels = [panel(photo, mask, instance, half, pose, None, f"{entry['name']}  photo {frame}  (input {order})"),
+                      panel(photo, mask, instance, half, pose, mesh, f'SAM 3D, {args.pose} pose')]
+            if other is not None:
+                panels.append(panel(photo, mask, instance, half, pose, other, args.compare_name))
+            path = args.overlays / f"{entry['scene']}_{entry['name']}_photo{frame:04d}.jpg"
+            Image.fromarray(np.hstack(panels)).save(path, quality=90)
+            row['overlays'].append(str(path))
+    args.report.write_text(json.dumps(report, indent=1))
+
+    def line(label, m):
+        return (f"    {label:<22} box extent x{m['extent_ratio'][0]:.2f} x{m['extent_ratio'][1]:.2f} x{m['extent_ratio'][2]:.2f}, centre off "
+                f"{m['centre_offset_m'][0] * 100:+.0f} {m['centre_offset_m'][1] * 100:+.0f} {m['centre_offset_m'][2] * 100:+.0f} cm, "
+                f"{'fits' if m['fits_box'] else 'does NOT fit'}; LiDAR median {m['lidar_median_m'] * 100:.1f} cm, {m['lidar_within_3cm'] * 100:.0f}% within 3 cm")
+    for row in report['objects']:
+        print(f"  {row['scene']} {row['name']:<16} {row['status']}" + (f", photos {row['frames']}" if row['frames'] else ''))
+        for pose in POSES:
+            if pose in row:
+                print(line(f"SAM 3D {pose}{' *' if pose == args.pose else ''}", row[pose]))
+        if args.compare_name in row:
+            print(line(args.compare_name, row[args.compare_name]))
+    done = [row for row in report['objects'] if row['status'] == 'ok']
+    fits = sum(row[args.pose]['fits_box'] for row in done)
+    print(f"{len(done)}/{len(report['objects'])} pieces exported ({args.pose} pose, * above), {fits} fit their RoomPlan box -> {args.recon}; report {args.report}")
+
+
+COMMANDS = {'sam3d_scene': main_sam3d_scene, 'sam3d_world': main_sam3d_world}
 
 
 def main():
