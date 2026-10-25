@@ -18,6 +18,8 @@ import numpy as np
 from .scene import CLUTTER, FLAT_TOP, OPENGL, Capture, back_project
 
 
+
+
 PHRASES = {'chair': ['chair'], 'table': ['table', 'desk'], 'television': ['television', 'monitor'], 'sofa': ['sofa'], 'bed': ['bed'],
            'storage': ['cabinet', 'shelf', 'wardrobe', 'drawers'], 'refrigerator': ['refrigerator'], 'stove': ['stove'],
            'oven': ['oven'], 'sink': ['sink'], 'toilet': ['toilet'], 'bathtub': ['bathtub'],
