@@ -12,10 +12,40 @@ import sys
 import time
 
 from PIL import Image
+from transformers import Sam3Model, Sam3Processor
 import cv2
 import numpy as np
+import torch
 
 from .scene import CLUTTER, FLAT_TOP, OPENGL, Capture, back_project
+
+ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
+
+
+def main_occluder_masks_all():
+    ap = argparse.ArgumentParser(); ap.add_argument('--capture', required=True); ap.add_argument('--words', default='chair,desk,table,person')
+    ap.add_argument('--out', default='occluders_union'); ap.add_argument('--thresh', type=float, default=0.45); a = ap.parse_args()
+    B = f'{ART}/scenes/{a.capture}_960_rgbd/capture/'; M = f'{ART}/scenes/{a.capture}_mesh/ws_scene/masks_sam3/'
+    n = len([f for f in os.listdir(B + 'rgb') if f.endswith('.png')]); O = M + a.out + '/'; os.makedirs(O, exist_ok=True)
+    model = Sam3Model.from_pretrained('facebook/sam3').to('cuda', dtype=torch.bfloat16).eval(); proc = Sam3Processor.from_pretrained('facebook/sam3')
+    made = 0
+    for k in range(n):
+        sam = cv2.imread(M + f'occluders/{k:04d}.png', 0)
+        if sam is None:                                                      # not in the scene's pass: run SAM 3 here
+            im = Image.open(B + f'rgb/{k:06d}.png').convert('RGB'); m = np.zeros((im.size[1], im.size[0]), bool)
+            for w in a.words.split(','):
+                inp = proc(images=im, text=w, return_tensors='pt').to('cuda')
+                inp = {q: (x.to(torch.bfloat16) if torch.is_tensor(x) and x.is_floating_point() else x) for q, x in inp.items()}
+                with torch.no_grad(): out = model(**inp)
+                r = proc.post_process_instance_segmentation(out, threshold=a.thresh, mask_threshold=0.5, target_sizes=[im.size[::-1]])[0]
+                for mm in r['masks']: m |= mm.cpu().numpy() > 0
+            sam = cv2.dilate(m.astype(np.uint8) * 255, np.ones((41, 41), np.uint8)); made += 1
+        sam = cv2.resize(sam, (960, 720), interpolation=cv2.INTER_NEAREST)
+        box = cv2.imread(M + f'occluders_boxes/{k:04d}.png', 0)
+        u = np.maximum(sam, cv2.resize(box, (960, 720), interpolation=cv2.INTER_NEAREST) if box is not None else 0)
+        cv2.imwrite(O + f'{k:04d}.png', u)
+        if k % 500 == 0: print(f'  {k}/{n}, {made} new SAM 3 masks', flush=True)
+    print(f'{n} union masks ({made} photos segmented here) -> {O}')
 
 
 
@@ -617,7 +647,7 @@ def main_segment_glass_sam3():
     print(f"{len(rows)} photos, glass in {sum(row['share'] > 0 for row in rows)} of them, mean share {np.mean([row['share'] for row in rows]):.3f} -> {output}")
 
 
-COMMANDS = {'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
+COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
 
 
 def main():
