@@ -12,10 +12,11 @@ import sys
 import time
 
 from PIL import Image
-from transformers import Sam3Model, Sam3Processor
+from transformers import Sam3Model, Sam3Processor, AutoModelForZeroShotObjectDetection, AutoProcessor, Sam3TrackerModel, Sam3TrackerProcessor
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .scene import CLUTTER, FLAT_TOP, OPENGL, Capture, back_project
 
@@ -48,6 +49,67 @@ def main_occluder_masks_all():
     print(f'{n} union masks ({made} photos segmented here) -> {O}')
 
 
+
+
+SCENES = Path(ART + '/scenes')
+TEXT = ('power outlet. electrical outlet. wall socket. light switch. ceiling light. fluorescent light. ceiling lamp. '
+        'light fixture. smoke detector. air vent. sprinkler. thermostat. intercom.')
+def main_fixture_gdino():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--every', type=int, default=2)
+    ap.add_argument('--thresh', type=float, default=0.35)
+    a = ap.parse_args()
+    bundle = SCENES / f'{a.capture}_960_rgbd'
+    source = Path(json.loads((bundle / 'scene.json').read_text())['source'])
+    n = len(json.loads((bundle / 'capture/frames.json').read_text()))
+    mid = 'IDEA-Research/grounding-dino-base'
+    proc = AutoProcessor.from_pretrained(mid)
+    model = AutoModelForZeroShotObjectDetection.from_pretrained(mid).cuda().eval()
+    out, total = {}, 0
+    for i in range(0, n, a.every):
+        img = Image.open(source / 'frames' / f'{i:06d}.jpg').convert('RGB')
+        inp = proc(images=img, text=TEXT, return_tensors='pt').to('cuda')
+        with torch.no_grad():
+            o = model(**inp)
+        r = proc.post_process_grounded_object_detection(o, inp.input_ids, threshold=a.thresh, text_threshold=0.3, target_sizes=[img.size[::-1]])[0]
+        labels = r.get('text_labels', r['labels'])
+        dets = [dict(word=str(l), score=round(float(s), 3), box=[round(float(x), 1) for x in b]) for s, l, b in zip(r['scores'], labels, r['boxes'])
+                if (b[2] - b[0]) * (b[3] - b[1]) < 0.1 * img.size[0] * img.size[1]]
+        if dets:
+            out[i] = dets
+            total += len(dets)
+        if i % 100 == 0:
+            print(f'{i}/{n}: {total} boxes', flush=True)
+    (bundle / 'fixtures').mkdir(exist_ok=True)
+    (bundle / 'fixtures/gdino.json').write_text(json.dumps(out))
+    print(f'wrote {total} boxes in {len(out)} photos -> {bundle / "fixtures/gdino.json"}')
+
+
+SCENES = Path(ART + '/scenes')
+def main_fixture_seg():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    a = ap.parse_args()
+    bundle = SCENES / f'{a.capture}_960_rgbd'
+    source = Path(json.loads((bundle / 'scene.json').read_text())['source'])
+    boxes = json.loads((bundle / 'fixtures/gdino.json').read_text())
+    proc = Sam3TrackerProcessor.from_pretrained('facebook/sam3')
+    model = Sam3TrackerModel.from_pretrained('facebook/sam3').cuda().eval()
+    masks, scores = [], []
+    for key in sorted(boxes, key=int):
+        img = Image.open(source / 'frames' / f'{int(key):06d}.jpg').convert('RGB')
+        bx = [[d['box'] for d in boxes[key]]]
+        inp = proc(images=img, input_boxes=bx, return_tensors='pt').to('cuda')
+        with torch.no_grad():
+            o = model(**inp, multimask_output=False)
+        mk = proc.post_process_masks(o.pred_masks.cpu(), inp['original_sizes'])[0][:, 0].float()     # boxes x 1440 x 1920
+        mk = F.interpolate(mk[None], size=(720, 960), mode='area')[0] > 0.5
+        for j in range(len(boxes[key])):
+            masks.append(np.packbits(mk[j].numpy()))
+            scores.append(float(o.iou_scores[0, j].flatten()[0]))
+    np.savez_compressed(bundle / 'fixtures/gdino_masks.npz', mask=np.array(masks), score=np.array(scores))
+    print(f'{len(masks)} outlines, IoU score median {np.median(scores):.2f}')
 
 
 PHRASES = {'chair': ['chair'], 'table': ['table', 'desk'], 'television': ['television', 'monitor'], 'sofa': ['sofa'], 'bed': ['bed'],
@@ -647,7 +709,7 @@ def main_segment_glass_sam3():
     print(f"{len(rows)} photos, glass in {sum(row['share'] > 0 for row in rows)} of them, mean share {np.mean([row['share'] for row in rows]):.3f} -> {output}")
 
 
-COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
+COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'fixture_gdino': main_fixture_gdino, 'fixture_seg': main_fixture_seg, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
 
 
 def main():
