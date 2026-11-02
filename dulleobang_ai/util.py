@@ -295,6 +295,44 @@ def read_corners(path, attribute='TEXCOORD_0'):
 
 
 
+SHRINK, MARGIN = 0.015, 0.012
+EDGE, PROUD = 0.004, 0.003
+HELD, HELD_CELL, HELD_NEAR = 0.25, 0.05, 0.10
+def boxes(fixtures, centres, colours_at):
+    """(mask of the scan's triangles the shapes replace, [(vertices, faces, colours)] of the shapes, the fixtures left out
+    with no scan under them). `centres`: the scan's triangle centres; `colours_at(points)`: sRGB 0-255 colours for points
+    (the scan's nearest)."""
+    gone, added, unheld = np.zeros(len(centres), bool), [], []
+    for fixture in fixtures:
+        centre, normal, along, up = (np.array(fixture[key], float) for key in ('centre', 'normal', 'along', 'up'))
+        width, height = (max(side - SHRINK, 0.02) for side in fixture['size'])
+        stand = fixture['stand']
+        relative = centres - centre
+        flat = np.c_[relative @ along + width / 2, relative @ up + height / 2]
+        under = (flat >= 0).all(1) & (flat < [width, height]).all(1) & (np.abs(relative @ normal) < HELD_NEAR)
+        cells = np.ceil(width / HELD_CELL) * np.ceil(height / HELD_CELL)
+        if len(np.unique(np.floor(flat[under] / HELD_CELL).astype(int), axis=0)) < HELD * cells:
+            unheld.append(fixture)
+            continue
+        gone |= (np.abs(relative @ along) < width / 2 + EDGE) & (np.abs(relative @ up) < height / 2 + EDGE) \
+            & (relative @ normal > PROUD) & (relative @ normal < stand + MARGIN)       # only what stands out: the wall stays, no hole round it
+        corners = np.array([[sa * width / 2, sb * height / 2] for sa, sb in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+        back = centre + corners[:, :1] * along + corners[:, 1:] * up
+        front = back + stand * normal
+        vertices = np.vstack([back, front])
+        faces = [[4, 5, 6], [4, 6, 7]]                                    # the face, then the four sides
+        for i in range(4):
+            j = (i + 1) % 4
+            faces += [[i, j, 4 + j], [i, 4 + j, 4 + i]]
+        faces = np.array(faces)
+        outward = np.cross(vertices[faces[:, 1]] - vertices[faces[:, 0]], vertices[faces[:, 2]] - vertices[faces[:, 0]])
+        middle = vertices.mean(0)
+        flip = (outward * (vertices[faces].mean(1) - middle)).sum(1) < 0   # every face looking out of the box
+        faces[flip] = faces[flip][:, ::-1]
+        added.append((vertices, faces, colours_at(vertices)))
+    return gone, added, unheld
+
+
 DARK, CLOSE_DEPTH = 40, 0.35   # junk(): mean luma (0-255) under which, median LiDAR (m) under which a photo shows nothing of the room
 def junk(capture):
     """Photos that show nothing of the room and still pass every depth test: one nearly black (a finger over the lens:
