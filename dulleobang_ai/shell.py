@@ -3,6 +3,7 @@ planar snapping, furniture taken out of the shell, long edges split, crumbs remo
 
     python -m dulleobang_ai.shell COMMAND [args]
 """
+from collections import Counter
 from pathlib import Path
 import argparse
 import json
@@ -12,11 +13,13 @@ import time
 
 import cv2
 import numpy as np
+import nvdiffrast.torch as dr
 import open3d as o3d
 import open3d.core as o3c
 import torch
 
-from .util import write_glb
+from .common import clip_matrix
+from .util import write_glb, read_glb
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -299,7 +302,136 @@ def main_tsdf_gpu():
     print(f'wrote {out}: {len(f)} triangles, {len(v)} vertices  {time.time() - t0:.0f}s')
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu}
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+W, H = 960, 720
+LEAST = 3
+WORD = {'light switch': 'switch', 'power outlet': 'socket', 'electrical outlet': 'socket', 'wall socket': 'socket',
+        'outlet': 'socket', 'socket': 'socket', 'ceiling light': 'light', 'fluorescent': 'light', 'ceiling lamp': 'light',
+        'light fixture': 'light', 'lamp': 'light', 'smoke detector': 'detector', 'air vent': 'vent', 'sprinkler': 'sprinkler',
+        'thermostat': 'thermostat', 'intercom': 'intercom'}                       # first match wins ('light switch' before 'light')
+NEAR = {'socket': 0.05, 'switch': 0.05}
+STANDARD = {'socket': (0.075, 0.122, 0.0085), 'switch': (0.075, 0.122, 0.0085), 'detector': (0.10, 0.10, 0.045),
+            'light': (0.60, 0.60, 0.03), 'intercom': (0.20, 0.14, 0.035), 'sprinkler': (0.05, 0.05, 0.03),
+            'thermostat': (0.09, 0.12, 0.02), 'vent': (0.20, 0.20, 0.008)}
+def kind_of(word):
+    for w, k in WORD.items():
+        if w in word:
+            return k
+    return None
+def main_fixture_lift():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--shell', required=True)
+    a = ap.parse_args()
+    dev = 'cuda'
+    bundle = SCENES / f'{a.capture}_960_rgbd'
+    z = np.load(bundle / 'refine/refined_drop.npz')
+    c2w, K = z['c2w'], z['K']
+    boxes = json.loads((bundle / 'fixtures/gdino.json').read_text())
+    v, f, _ = read_glb(WEB / a.capture / a.shell)
+    v, f = v.astype(np.float32), f.astype(np.int32)
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+    g = dr.RasterizeCudaContext()
+    vh = torch.from_numpy(np.c_[v, np.ones(len(v))].astype(np.float32)).to(dev)
+    ft = torch.from_numpy(f).to(dev)
+    mfile = bundle / 'fixtures/gdino_masks.npz'
+    seg = np.load(mfile)['mask'] if mfile.exists() else None      # fixture_seg.py: SAM 3 outlines in the boxes
+    order = {}
+    for key in sorted(boxes, key=int):
+        for j in range(len(boxes[key])):
+            order[(key, j)] = len(order)
+    obs = []
+    for key, dets in boxes.items():
+        i = int(key)
+        M = torch.from_numpy(clip_matrix(K[i], np.linalg.inv(c2w[i]), W, H)).to(dev)
+        rast, _ = dr.rasterize(g, (vh @ M.T)[None].contiguous(), ft, (H, W))
+        pos = dr.interpolate(vh[None, :, :3].contiguous(), rast, ft)[0][0].cpu().numpy()
+        tri = rast[0, ..., 3].long().cpu().numpy() - 1
+        cam = c2w[i][:3, 3]
+        for jd, d in enumerate(dets):
+            kind = kind_of(d['word'])
+            if kind is None:
+                continue
+            x0, y0, x1, y1 = (np.array(d['box']) / 2)                      # to 960 x 720
+            cx, cy, hw, hh = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 4, (y1 - y0) / 4
+            ys, xs = slice(int(max(cy - hh, 0)), int(min(cy + hh, H - 1)) + 1), slice(int(max(cx - hw, 0)), int(min(cx + hw, W - 1)) + 1)
+            if seg is not None:
+                mk = np.unpackbits(seg[order[(key, jd)]])[:H * W].reshape(H, W).astype(bool)
+                T, P = tri[mk], pos[mk]
+                P, T = P[T >= 0], T[T >= 0]
+            else:
+                T = tri[ys, xs].ravel()
+                P = pos[ys, xs].reshape(-1, 3)[T >= 0]
+                T = T[T >= 0]
+            if len(T) < 6:
+                continue
+            n = np.median(fn[T], axis=0)
+            n /= np.linalg.norm(n) + 1e-9
+            c = np.median(P, axis=0)
+            if np.dot(n, cam - c) < 0:
+                n = -n
+            dist = np.linalg.norm(cam - c)
+            if dist > 3.0 or np.dot(n, (cam - c) / dist) < 0.3:
+                continue
+            # the box's corners cast onto the surface plane through c
+            Kf = K[i]
+            corners = []
+            for u, vv in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+                ray = c2w[i][:3, :3] @ np.array([(u - Kf[0, 2]) / Kf[0, 0], (vv - Kf[1, 2]) / Kf[1, 1], 1.0])
+                t = np.dot(c - cam, n) / np.dot(ray, n)
+                corners.append(cam + t * ray)
+            obs.append(dict(photo=i, kind=kind, score=d['score'], c=c, n=n, corners=np.array(corners), P=P if seg is not None else None))
+    # ---- one fixture: observations within 15 cm on the same surface
+    used = np.zeros(len(obs), bool)
+    fixtures = []
+    for k, o in enumerate(obs):
+        if used[k]:
+            continue
+        r = NEAR.get(o['kind'], 0.15)
+        grp = [j for j, e in enumerate(obs) if not used[j] and np.linalg.norm(e['c'] - o['c']) < r and np.dot(e['n'], o['n']) > 0.8]
+        used[grp] = True
+        G = [obs[j] for j in grp]
+        if len({e['photo'] for e in G}) < LEAST:
+            continue
+        kind = Counter(e['kind'] for e in G).most_common(1)[0][0]
+        c = np.median([e['c'] for e in G], axis=0)
+        n = np.mean([e['n'] for e in G], axis=0)
+        n /= np.linalg.norm(n)
+        up = np.array([0, 0, 1.0]) if abs(n[2]) < 0.5 else np.cross(n, [1.0, 0, 0])
+        up -= n * np.dot(up, n)
+        up /= np.linalg.norm(up)
+        along = np.cross(up, n)
+        def ext(e, ax):                              # the outline's extent when SAM 3 gave one, else the box's
+            if e['P'] is not None and len(e['P']) > 20:
+                q = e['P'] @ ax
+                return np.percentile(q, 97) - np.percentile(q, 3)
+            return np.ptp(e['corners'] @ ax)
+        ws = [ext(e, along) for e in G]
+        hs = [ext(e, up) for e in G]
+        w, h = float(np.median(ws)), float(np.median(hs))
+        sw, sh, stand = STANDARD[kind]
+        standard = False
+        for a_, b_ in ((sw, sh), (sh, sw)):
+            if abs(w - a_) < 0.6 * a_ and abs(h - b_) < 0.6 * b_:
+                w, h, standard = a_, b_, True
+                break
+        # a socket / switch far from its standard size is something else (a whiteboard, a panel): not a fixture
+        if kind in ('socket', 'switch', 'detector', 'sprinkler', 'thermostat') and not standard:
+            continue
+        if kind == 'light' and not (0.15 < max(w, h) < 1.6):
+            continue
+        fixtures.append(dict(kind=kind, views=len({e['photo'] for e in G}), standard=standard, centre=np.round(c, 4).tolist(),
+                             normal=np.round(n, 4).tolist(), along=np.round(along, 4).tolist(), up=np.round(up, 4).tolist(),
+                             size=[round(w, 3), round(h, 3)], stand=stand,
+                             votes=dict(Counter(e['kind'] for e in G)), photos=sorted({e['photo'] for e in G})[:20]))
+    dst = SCENES / f'{a.capture}_mesh/fixtures_gdino.json'
+    dst.write_text(json.dumps(dict(fixtures=fixtures), indent=1))
+    print(f'{len(obs)} boxes on the shell -> {len(fixtures)} fixtures', dict(Counter(x['kind'] for x in fixtures)), '->', dst)
+
+
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'fixture_lift': main_fixture_lift}
 
 
 def main():
