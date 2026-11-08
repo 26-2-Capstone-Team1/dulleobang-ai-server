@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 
+import cv2
 import numpy as np
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
@@ -293,6 +294,58 @@ def read_corners(path, attribute='TEXCOORD_0'):
 
 
 
+def glass_share(capture, M, dims, every=4):
+    """Share of a door's face that the SAM 3 glass masks (ws_scene/masks_sam3/glass) call glass."""
+    scenes = Path(ART + '/scenes')
+    gdir = scenes / f'{capture}_mesh/ws_scene/masks_sam3/glass'
+    if not gdir.exists():
+        return 1.0
+    try:
+        z = np.load(scenes / f'{capture}_960_rgbd/refine/refined_drop.npz')
+    except Exception:
+        return 1.0
+    c2w, K = z['c2w'], z['K']
+    tf = json.loads((scenes / f'{capture}_mesh/ws_scene/transforms.json').read_text())
+    turns = tf.get('upright_turns', 0)
+    u, v = np.meshgrid(np.linspace(-0.4, 0.4, 9), np.linspace(-0.4, 0.4, 9))
+    pts = (M @ np.stack([u.ravel() * dims[0], v.ravel() * dims[1], np.zeros(u.size), np.ones(u.size)]))[:3].T
+    hits, seen = 0, 0
+    for i in range(0, len(c2w), every):
+        q = (pts - c2w[i][:3, 3]) @ c2w[i][:3, :3]
+        if (q[:, 2] < 0.3).any():
+            continue
+        x = q[:, 0] / q[:, 2] * K[i][0, 0] + K[i][0, 2]; y = q[:, 1] / q[:, 2] * K[i][1, 1] + K[i][1, 2]
+        ok = (x >= 0) & (x < 960) & (y >= 0) & (y < 720)
+        if ok.mean() < 0.6:
+            continue
+        g = cv2.imread(str(gdir / f'{i:04d}.png'), 0)
+        if g is None:
+            continue
+        g = cv2.resize(g, (960, 720), interpolation=cv2.INTER_NEAREST)    # masks_sam3 is in the photos' own layout
+        hits += int((g[y[ok].astype(int), x[ok].astype(int)] > 127).sum()); seen += int(ok.sum())
+    return hits / seen if seen else 1.0
+def glass_panes(capture, only=None):
+    """RoomPlan doors and windows as world -> unit box matrices (row-major 4x4; inside = all |coords| <= 1), so the
+    viewer can draw them as glass: a photo's view through a pane is the corridor behind it, not the pane."""
+    try:
+        source = Path(json.loads((Path(ART + '/scenes') / f'{capture}_960_rgbd/scene.json').read_text())['source'])
+        rp = json.loads((source / 'roomplan.json').read_text())
+    except Exception:
+        return []
+    P = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], float)     # ARKit -> capture world (x, -z, y)
+    out = []
+    for kind in ('doors', 'windows', 'openings'):
+        for i, o in enumerate(rp.get(kind, [])):
+            M = np.array(o['transform']).reshape(4, 4).T
+            if only is not None:                                      # given: exactly these are glass (e.g. door1,opening0)
+                if f'{kind[:-1]}{i}' not in only:
+                    continue
+            elif kind == 'openings' or (kind == 'doors' and glass_share(capture, P @ M, np.array(o['dimensions'], float)) < 0.3):
+                continue                                              # a wooden door is wall, not glass
+            half = np.array(o['dimensions'], float) / 2 + np.array([-0.03, -0.03, 0.06])   # inside the frame, 6 cm deep
+            S = np.diag([*half, 1.0])
+            out.append(dict(kind='door' if kind == 'openings' else kind[:-1], world_to_box=np.round(np.linalg.inv(P @ M @ S), 6).tolist()))
+    return out
 
 
 SHRINK, MARGIN = 0.015, 0.012

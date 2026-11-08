@@ -19,7 +19,7 @@ import open3d.core as o3c
 import torch
 
 from .common import clip_matrix
-from .util import write_glb, read_glb
+from .util import write_glb, read_glb, boxes
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -431,7 +431,122 @@ def main_fixture_lift():
     print(f'{len(obs)} boxes on the shell -> {len(fixtures)} fixtures', dict(Counter(x['kind'] for x in fixtures)), '->', dst)
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'fixture_lift': main_fixture_lift}
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+def main_shell_fixtures():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--shell', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--relabel', type=int, default=0, help='1: a fixture on the wrong surface for its kind is renamed, not dropped')
+    ap.add_argument('--fixtures', default=None, help='default scenes/<capture>_mesh/fixtures.json (fixture_lift.py writes fixtures_gdino.json)')
+    a = ap.parse_args()
+    fx = json.loads((Path(a.fixtures) if a.fixtures else SCENES / f'{a.capture}_mesh/fixtures.json').read_text())
+    fixtures = fx['fixtures'] if isinstance(fx, dict) else fx
+    # where such a thing can be: lights, detectors, sprinklers, ceiling vents and downlights face down from the ceiling;
+    # sockets, switches, panels, locks, thermostats, intercoms, baseboards stand on a wall; thresholds lie on the floor.
+    # Nothing inside a door or a window (what SAM 3 finds there is a reflection or the corridor behind the glass).
+    sv = WEB / a.capture / 'shell_view.json'
+    if sv.exists():
+        panes = [np.array(p_['world_to_box']) for p_ in json.loads(sv.read_text()).get('panes', [])]
+    else:                                                              # a new capture: from RoomPlan, as publish_view does
+        from .util import glass_panes
+        panes = [np.array(p_['world_to_box']) for p_ in glass_panes(a.capture)]
+    ceiling_kinds = {'light', 'detector', 'sprinkler', 'vent', 'downlight'}
+
+    def allowed(x):
+        nz = x['normal'][2]
+        c = np.r_[np.array(x['centre'], float), 1]
+        if any(np.all(np.abs((P_ @ c)[:3]) <= 1.15) for P_ in panes):
+            return False
+        if x['kind'] in ceiling_kinds:
+            return nz < -0.8
+        if x['kind'] == 'threshold':
+            return nz > 0.8
+        return abs(nz) < 0.3
+    n0 = len(fixtures)
+    if a.relabel:                    # a real thing (Grounding DINO, several views) named wrong: its surface says what it is
+        for x in fixtures:
+            nz = x['normal'][2]
+            if nz < -0.8 and x['kind'] not in ceiling_kinds:
+                x['kind'], x['stand'] = ('detector', 0.045) if max(x['size']) < 0.25 else ('light', 0.03)
+            elif abs(nz) < 0.3 and x['kind'] in ceiling_kinds:
+                x['kind'], x['stand'] = 'panel', 0.015
+    fixtures = [x for x in fixtures if allowed(x)]
+    print(f'{n0 - len(fixtures)} of {n0} fixtures dropped (wrong surface for their kind or inside a door / window)')
+    v, f, _ = read_glb(WEB / a.capture / a.shell)
+    # what LiDAR measured well (stands out far more than the prior's depth: an air conditioner) keeps its scan
+    vc = v[f].mean(1)
+    def measured(x):
+        c, n = np.array(x['centre'], float), np.array(x['normal'], float)
+        al, up = np.array(x['along'], float), np.array(x['up'], float)
+        r = vc - c
+        inside = (np.abs(r @ al) < x['size'][0] / 2) & (np.abs(r @ up) < x['size'][1] / 2) & (np.abs(r @ n) < 0.4)
+        return inside.any() and np.percentile(r[inside] @ n, 90) > 3 * x['stand'] + 0.02
+    m0 = len(fixtures)
+    fixtures = [x for x in fixtures if not measured(x)]
+    print(f'{m0 - len(fixtures)} fixtures left to the scan (LiDAR measured them standing well out)')
+    # ---- installed square to the room: nobody fits a socket askew. A wall fixture's face is vertical with its edges
+    # level / plumb, and its wall's direction snaps to the room's (RoomPlan walls, within 12 deg); a ceiling or floor
+    # fixture faces straight down / up with its edges along the room's walls. A baseboard stands on the floor.
+    source = Path(json.loads((SCENES / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    yaws = []
+    for w_ in json.loads((source / 'roomplan.json').read_text()).get('walls', []):
+        M = np.array(w_['transform']).reshape(4, 4).T
+        d = M[:3, 0]                                          # the wall's length axis, ARKit -> world (x, -z, y)
+        yaws.append(np.arctan2(-d[2], d[0]) % (np.pi / 2))
+    yaw0 = float(np.angle(np.mean(np.exp(4j * np.array(yaws))))) / 4 if yaws else 0.0
+    floor_z = float(np.percentile(v[:, 2], 1))
+
+    def snap_yaw(t):
+        k = np.round((t - yaw0) / (np.pi / 2))
+        s = yaw0 + k * np.pi / 2
+        return s if abs(t - s) < np.radians(12) else t
+    for x in fixtures:
+        n, al = np.array(x['normal'], float), np.array(x['along'], float)
+        if abs(n[2]) < 0.5:
+            t = snap_yaw(np.arctan2(n[1], n[0]))
+            n = np.array([np.cos(t), np.sin(t), 0.0])
+            up = np.array([0, 0, 1.0])
+        else:
+            n = np.array([0, 0, -1.0 if n[2] < 0 else 1.0])
+            t = snap_yaw(np.arctan2(al[1], al[0]))
+            al = np.array([np.cos(t), np.sin(t), 0.0])
+            up = np.cross(n, al)
+        al = np.cross(up, n)
+        al /= np.linalg.norm(al)
+        x['normal'], x['along'], x['up'] = n.tolist(), al.tolist(), (up / np.linalg.norm(up)).tolist()
+        if x['kind'] == 'baseboard':
+            h = float(np.clip(x['size'][1], 0.06, 0.12))
+            x['size'] = [x['size'][0], h]
+            c = np.array(x['centre'], float)
+            c[2] = floor_z + h / 2                            # standing on the floor, no gap under it
+            x['centre'] = c.tolist()
+    # ---- one thing found under several words (a socket also as a switch and a panel): the smallest face keeps the place
+    fixtures.sort(key=lambda x: x['size'][0] * x['size'][1])
+    kept = []
+    for x in fixtures:
+        c = np.array(x['centre'])
+        if x['kind'] == 'baseboard' or all(k_['kind'] == 'baseboard' or np.linalg.norm(c - np.array(k_['centre'])) > 0.6 * max(max(k_['size']), max(x['size']))
+                                           for k_ in kept):
+            kept.append(x)
+    print(f'{len(fixtures) - len(kept)} duplicates dropped; room yaw {np.degrees(yaw0):.1f} deg, floor {floor_z:.3f} m')
+    fixtures = kept
+    centres = v[f].mean(1)
+    gone, added, *_ = boxes(fixtures, centres, lambda p: np.full((len(p), 3), 180.0))   # (the third: fixtures left out)
+    vs, fs, off = [v], [f[~gone]], len(v)
+    for bv, bf, _ in added:
+        vs.append(bv), fs.append(bf + off)
+        off += len(bv)
+    V, Fc = np.concatenate(vs).astype(np.float32), np.concatenate(fs).astype(np.int32)
+    write_glb(WEB / a.capture / a.out, V, Fc, np.full((len(V), 3), 180.0))
+    kinds = {}
+    for x in fixtures:
+        kinds[x.get('kind', '?')] = kinds.get(x.get('kind', '?'), 0) + 1
+    print(f'{len(fixtures)} fixtures {kinds}: {int(gone.sum())} shell triangles replaced by {sum(len(b[1]) for b in added)} -> {a.out}')
+
+
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures}
 
 
 def main():
