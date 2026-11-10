@@ -17,6 +17,7 @@ import nvdiffrast.torch as dr
 import open3d as o3d
 import open3d.core as o3c
 import torch
+import trimesh
 
 from .common import clip_matrix
 from .util import write_glb, read_glb, boxes
@@ -302,6 +303,71 @@ def main_tsdf_gpu():
     print(f'wrote {out}: {len(f)} triangles, {len(v)} vertices  {time.time() - t0:.0f}s')
 
 
+WEB = Path(ART + '/web/pointmesh')
+def main_shell_holes():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--size', type=float, default=0.5)
+    a = ap.parse_args()
+    v, f, _ = read_glb(WEB / a.capture / a.mesh)
+    m = o3d.t.geometry.TriangleMesh(o3d.core.Tensor(v.astype(np.float32)), o3d.core.Tensor(f.astype(np.int32)))
+    filled = m.fill_holes(hole_size=a.size)
+    v2, f2 = filled.vertex.positions.numpy(), filled.triangle.indices.numpy()
+    write_glb(WEB / a.capture / a.out, v2, f2, np.full((len(v2), 3), 200))       # untextured; the bake paints it
+    print(f'wrote {a.out}: {len(f2) - len(f):,} triangles added in holes under {a.size} m')
+
+
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+def main_shell_floating():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--touch', type=float, default=0.05)
+    ap.add_argument('--share', type=float, default=0.05)
+    ap.add_argument('--keep-above', type=float, default=1.9, help='pieces whose lowest point is this high above the floor (m) '
+                    'stay: a projector or lamp hangs from the ceiling on a mount too thin for LiDAR, so it looks floating')
+    a = ap.parse_args()
+    path = WEB / a.capture / a.mesh
+    v, f, _ = read_glb(path)
+    m = trimesh.Trimesh(v, f, process=False)
+    src = Path(json.loads((SCENES / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    rp = json.loads((src / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]                     # ARKit -> bundle (z up)
+    walls = [(np.linalg.inv(A @ np.array(w['transform']).reshape(4, 4).T), np.array(w['dimensions']) / 2) for w in rp['walls']]
+    floor, ceil = np.percentile(v[:, 2], 1), np.percentile(v[:, 2], 99)
+    near = (np.abs(v[:, 2] - floor) < a.touch) | (np.abs(v[:, 2] - ceil) < a.touch)
+    vh = np.c_[v, np.ones(len(v))]
+    for Ti, hh in walls:                                              # wall frame: z is the wall's normal
+        loc = vh @ Ti.T
+        near |= (np.abs(loc[:, 2]) < a.touch) & (np.abs(loc[:, 0]) < hh[0] + 0.1)
+    # a window set back in the wall (its glass and reveals behind the wall face) touches no wall plane, but it is the room
+    windows = [(np.linalg.inv(A @ np.array(w['transform']).reshape(4, 4).T), np.array(w['dimensions']) / 2)
+               for w in rp.get('windows', []) + rp.get('doors', [])]
+    in_window = np.zeros(len(v), bool)
+    for Ti, hh in windows:
+        loc = vh @ Ti.T
+        in_window |= (np.abs(loc[:, 0]) < hh[0] + 0.1) & (np.abs(loc[:, 1]) < hh[1] + 0.1) & (loc[:, 2] > -0.7) & (loc[:, 2] < 0.1)
+    labels = trimesh.graph.connected_component_labels(m.face_adjacency, node_count=len(m.faces))
+    keep = np.ones(len(m.faces), bool)
+    dropped = []
+    for k in range(labels.max() + 1):
+        fk = labels == k
+        vk = np.unique(m.faces[fk])
+        if near[vk].mean() < a.share and v[vk, 2].min() < floor + a.keep_above and in_window[vk].mean() < 0.3:
+            keep[fk] = False
+            dropped.append((int(fk.sum()), v[vk].mean(0).round(2).tolist()))
+    used, inv = np.unique(f[keep], return_inverse=True)
+    out = WEB / a.capture / a.out
+    write_glb(out, v[used], inv.reshape(-1, 3), np.full((len(used), 3), 180.0))   # same layout as tsdf_gpu.py writes
+    dropped.sort(reverse=True)
+    print(f'floor {floor:+.2f} ceiling {ceil:+.2f}; dropped {len(dropped)} floating pieces, {sum(d[0] for d in dropped):,} faces '
+          f'(largest {dropped[:4]}) -> {out}: {int(keep.sum()):,} faces')
+
+
 SCENES = Path(ART + '/scenes')
 WEB = Path(ART + '/web/pointmesh')
 W, H = 960, 720
@@ -546,7 +612,7 @@ def main_shell_fixtures():
     print(f'{len(fixtures)} fixtures {kinds}: {int(gone.sum())} shell triangles replaced by {sum(len(b[1]) for b in added)} -> {a.out}')
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures}
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures}
 
 
 def main():
