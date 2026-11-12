@@ -19,8 +19,8 @@ import open3d.core as o3c
 import torch
 import trimesh
 
-from .common import clip_matrix
-from .util import write_glb, read_glb, boxes
+from .common import clip_matrix, load_mesh
+from .util import write_glb, read_glb, boxes, write_glb_multi
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -612,7 +612,112 @@ def main_shell_fixtures():
     print(f'{len(fixtures)} fixtures {kinds}: {int(gone.sum())} shell triangles replaced by {sum(len(b[1]) for b in added)} -> {a.out}')
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures}
+def main_opening_clear():
+    ap = argparse.ArgumentParser(); ap.add_argument('room'); ap.add_argument('out'); ap.add_argument('--roomplan', required=True)
+    ap.add_argument('--kinds', default='openings', help='comma list of RoomPlan keys whose rectangles stay open')
+    ap.add_argument('--pick', default='', help="only these, e.g. doors:0 - a closed door taken out (its leaf is a measured surface: "
+                    "everything within --depth of its plane inside its frame goes, not only flat faces)")
+    ap.add_argument('--depth', type=float, default=0.03)
+    a = ap.parse_args()
+    rp = json.load(open(a.roomplan))
+    try:
+        v, f, uv, piece, texs = load_mesh(a.room); piece = np.asarray(piece); vc = None
+    except Exception:
+        from .util import read_glb, write_glb
+        v, f, vc = read_glb(a.room); v = np.asarray(v, np.float64); f = np.asarray(f, np.int64); texs = []
+    c = v[f].mean(1); n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]); n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    ca = np.c_[c[:, 0], c[:, 2], -c[:, 1], np.ones(len(c))]                   # the room's Z-up world -> ARKit
+    na = np.c_[n[:, 0], n[:, 2], -n[:, 1]]
+    drop = np.zeros(len(f), bool)
+    picks = [(p.split(':')[0], int(p.split(':')[1])) for p in a.pick.split(',') if p]
+    for key, o in ([(k_, rp[k_][i_]) for k_, i_ in picks] if picks else [(k_, o_) for k_ in a.kinds.split(',') for o_ in rp.get(k_, [])]):
+        if True:
+            Mi = np.linalg.inv(np.array(o['transform']).reshape(4, 4).T); w, h = o['dimensions'][:2]
+            lo = ca @ Mi.T; ln = na @ Mi[:3, :3].T
+            d = (np.abs(lo[:, 0]) < w / 2 - 0.02) & (np.abs(lo[:, 1]) < h / 2 - 0.02) & (np.abs(lo[:, 2]) < a.depth)
+            # a step or a sill in the opening is real: faces under the higher of the two floors beside it stay (a stage
+            # 30 cm up behind its 5.7 m opening keeps its front)
+            side = (np.abs(lo[:, 0]) < w / 2) & (np.abs(lo[:, 2]) > 0.1) & (np.abs(lo[:, 2]) < 1.0) & (na[:, 1] > 0.9)   # ARKit y up
+            if side.any():
+                yb = lo[:, 1] + h / 2                                          # height above the opening's bottom
+                ups = yb[side & (yb < 0.8)]
+                if len(ups) > 50:
+                    top = float(np.percentile(ups, 95))
+                    kept = int((d & (yb < top + 0.02)).sum()); d &= yb >= top + 0.02
+                    if kept: print(f'  {kept:,} faces under the higher floor beside it ({top * 100:.0f} cm up) kept', flush=True)
+            if not picks:
+                d &= np.abs(ln[:, 2]) > 0.9                                   # a wide opening: only the flat fill across it
+            print(f'{key[:-1]} {w:.2f} x {h:.2f} m: {int(d.sum()):,} flat faces across it dropped')
+            drop |= d
+    if vc is not None:
+        keep = ~drop; u, inv = np.unique(f[keep], return_inverse=True)
+        write_glb(a.out, v[u], inv.reshape(-1, 3), np.asarray(vc)[u]); print(f'-> {a.out}'); sys.exit(0)
+    parts = []
+    for k, t in enumerate(texs):
+        s = (piece == k) & ~drop
+        if not s.any():
+            continue
+        u, inv = np.unique(f[s], return_inverse=True)
+        ok, buf = cv2.imencode('.jpg', cv2.cvtColor((np.clip(t[..., :3], 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        parts.append((v[u], inv.reshape(-1, 3), uv[u], buf.tobytes()))
+    write_glb_multi(a.out, parts, mime='image/jpeg')
+    print(f'-> {a.out}')
+
+
+def main_zone_clear():
+    room, out = sys.argv[1], sys.argv[2]
+    CJ = json.load(open(f"{ART}/web/pointmesh/{os.environ['CAPTURE']}/collision.json"))
+    try:
+        v, f, uv, piece, texs = load_mesh(room); vc = None
+    except Exception:
+        from .util import read_glb, write_glb
+        v, f, vc = read_glb(room); v = np.asarray(v, np.float64); f = np.asarray(f, np.int64); texs = []; piece = np.zeros(len(f), int)
+    c = v[f].mean(1); n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]); n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    par = np.zeros(len(c), bool)
+    for w in CJ['walls']:
+        a = np.array(w['a']); b = np.array(w['b']); ab = b - a; t_ = np.clip(((c[:, :2] - a) @ ab) / (ab @ ab), 0, 1)
+        dw = np.linalg.norm(c[:, :2] - a - t_[:, None] * ab, axis=1) - w['thickness'] / 2
+        nrm = np.array([-ab[1], ab[0], 0]) / np.linalg.norm(ab)
+        par |= (np.abs(dw) < float(os.environ.get('ZC_WALL_TOL', 0.025))) & (np.abs(n @ nrm) > 0.9)   # ZC_WALL_TOL: a wall
+    par |= ((np.abs(c[:, 2] - CJ['floor_z']) < 0.025) | (np.abs(c[:, 2] - CJ['ceiling_z']) < 0.025)) & (np.abs(n[:, 2]) > 0.9)
+    inb = np.zeros(len(c), bool); allx = np.zeros(len(c), bool); stand = np.zeros(len(c), bool)       # obbx: everything in the box goes (wall layers too)
+    for z in sys.argv[3:]:
+        if z.startswith('obbx:'):
+            pid, *rest = z[5:].split(','); pad = float(rest[0]) if rest else 0.03; up = float(rest[1]) if len(rest) > 1 else 0.0
+            it = next(x for x in CJ['furniture'] if x['id'] == pid); ob = it['obb']; y = np.radians(ob['yaw_deg'])
+            R = np.array([[np.cos(y), -np.sin(y), 0], [np.sin(y), np.cos(y), 0], [0, 0, 1]]); l = (c - np.array(ob['center'])) @ R
+            hz = np.array(ob['size']) / 2 + pad; l[:, 2] -= up / 2; hz[2] += up / 2
+            allx |= np.all(np.abs(l) <= hz, 1)
+            continue
+        if z.startswith('box:'):
+            B = [float(t) for t in z[4:].split(',')]
+            inb |= (c[:, 0] >= B[0]) & (c[:, 0] <= B[1]) & (c[:, 1] >= B[2]) & (c[:, 1] <= B[3]) & (c[:, 2] >= B[4]) & (c[:, 2] <= B[5])
+        elif z.startswith('obb:'):
+            pid, *rest = z[4:].split(','); pad = float(rest[0]) if rest else 0.03; up = float(rest[1]) if len(rest) > 1 else 0.0
+            it = next(x for x in CJ['furniture'] if x['id'] == pid); ob = it['obb']; y = np.radians(ob['yaw_deg'])
+            R = np.array([[np.cos(y), -np.sin(y), 0], [np.sin(y), np.cos(y), 0], [0, 0, 1]]); l = (c - np.array(ob['center'])) @ R
+            hz = np.array(ob['size']) / 2 + pad; l[:, 2] -= up / 2; hz[2] += up / 2     # up: the box grown upward (a headboard above it)
+            inb |= np.all(np.abs(l) <= hz, 1)
+            z0_ = ob['center'][2] - ob['size'][2] / 2                          # what the piece stands on stays (a stage's floor
+            stand |= np.all(np.abs(l) <= hz, 1) & (n[:, 2] > 0.9) & (np.abs(c[:, 2] - z0_) < 0.04)   # under the lectern)
+    flat_fc = ((np.abs(c[:, 2] - CJ['floor_z']) < 0.025) | (np.abs(c[:, 2] - CJ['ceiling_z']) < 0.025)) & (np.abs(n[:, 2]) > 0.9)
+    drop = (inb & ~par & ~stand) | (allx & ~flat_fc)
+    if vc is not None:
+        keep = ~drop; u, inv = np.unique(f[keep], return_inverse=True)
+        write_glb(out, v[u], inv.reshape(-1, 3), np.asarray(vc)[u])
+        print(f'{int(drop.sum()):,} faces off the planes in the box removed ({int((inb & par).sum()):,} plane faces kept) -> {out}'); sys.exit(0)
+    parts = []
+    for k, t in enumerate(texs):
+        s = (np.asarray(piece) == k) & ~drop
+        if s.any():
+            u, inv = np.unique(f[s], return_inverse=True)
+            ok, buf = cv2.imencode('.jpg', cv2.cvtColor((np.clip(t[..., :3], 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 93])
+            parts.append((v[u], inv.reshape(-1, 3), uv[u], buf.tobytes()))
+    write_glb_multi(out, parts, mime='image/jpeg')
+    print(f'{int(drop.sum()):,} faces off the planes in the box removed ({int((inb & par).sum()):,} plane faces kept) -> {out}')
+
+
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures, 'opening_clear': main_opening_clear, 'zone_clear': main_zone_clear}
 
 
 def main():

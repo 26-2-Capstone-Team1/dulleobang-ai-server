@@ -292,6 +292,37 @@ def read_corners(path, attribute='TEXCOORD_0'):
     return corners
 
 
+def write_glb_multi(path, parts, mime='image/png'):
+    """parts: list of (vertices, faces, uvs, image bytes in `mime`). One mesh with one primitive / material / texture per part."""
+    blobs, views, accessors, prims, mats, texs, imgs = [], [], [], [], [], [], []
+
+    def add(b, target=None):
+        off = sum(len(x) for x in blobs)
+        blobs.append(b + b'\0' * (-len(b) % 4))
+        views.append(dict(buffer=0, byteOffset=off, byteLength=len(b), **({'target': target} if target else {})))
+        return len(views) - 1
+    for k, (v, f, uv, png) in enumerate(parts):
+        v = np.ascontiguousarray(v, '<f4'); uv = np.ascontiguousarray(uv, '<f4'); f = np.ascontiguousarray(f, '<u4')
+        a0 = len(accessors)
+        accessors.append(dict(bufferView=add(v.tobytes(), 34962), componentType=5126, count=len(v), type='VEC3',
+                              min=v.min(0).tolist(), max=v.max(0).tolist()))
+        accessors.append(dict(bufferView=add(uv.tobytes(), 34962), componentType=5126, count=len(uv), type='VEC2'))
+        accessors.append(dict(bufferView=add(f.tobytes(), 34963), componentType=5125, count=f.size, type='SCALAR'))
+        imgs.append(dict(bufferView=add(bytes(png)), mimeType=mime))
+        texs.append(dict(source=k, sampler=0))
+        mats.append(dict(doubleSided=True, extensions=dict(KHR_materials_unlit={}),
+                         pbrMetallicRoughness=dict(baseColorTexture=dict(index=k), metallicFactor=0, roughnessFactor=1)))
+        prims.append(dict(attributes=dict(POSITION=a0, TEXCOORD_0=a0 + 1), indices=a0 + 2, material=k))
+    data = b''.join(blobs)
+    doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)], extensionsUsed=['KHR_materials_unlit'],
+               meshes=[dict(primitives=prims)], materials=mats, textures=texs, images=imgs,
+               samplers=[dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071)],
+               buffers=[dict(byteLength=len(data))], bufferViews=views, accessors=accessors)
+    text = json.dumps(doc, separators=(',', ':')).encode()
+    text += b' ' * (-len(text) % 4)
+    with open(path, 'wb') as s:
+        s.write(struct.pack('<III', 0x46546C67, 2, 12 + 8 + len(text) + 8 + len(data)) + struct.pack('<II', len(text), 0x4E4F534A)
+                + text + struct.pack('<II', len(data), 0x004E4942) + data)
 
 
 def glass_share(capture, M, dims, every=4):
