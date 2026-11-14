@@ -379,6 +379,71 @@ def glass_panes(capture, only=None):
     return out
 
 
+def edges(img_u8):
+    g = cv2.GaussianBlur(cv2.cvtColor(img_u8, cv2.COLOR_RGB2GRAY), (0, 0), 1.5)
+    return cv2.Canny(g, 30, 80)
+def lattice(gray):
+    """two shortest non-collinear repeat vectors of a periodic texture (tiles, grout), from the autocorrelation; None
+    when there is no clear repeat"""
+    g = gray - gray.mean()
+    S = g.shape[0]
+    f = np.fft.rfft2(g, s=(2 * S, 2 * S))
+    ac = np.fft.fftshift(np.fft.irfft2(f * np.conj(f), s=(2 * S, 2 * S)))
+    ac = (ac / max(ac.max(), 1e-9)).astype(np.float32)
+    c = S
+    yy, xx = np.mgrid[0:2 * S, 0:2 * S]
+    r = np.hypot(yy - c, xx - c)
+    peaks = (ac == cv2.dilate(ac, np.ones((9, 9), np.uint8))) & (ac > 0.3) & (r > 12) & (r < S * 0.6)
+    pts = sorted(((r[y, x], np.array([x - c, y - c], np.float64)) for y, x in zip(*np.nonzero(peaks))), key=lambda t: t[0])
+    if not pts:
+        return None
+    t1 = pts[0][1]
+    for _, t in pts[1:]:
+        if abs(t1[0] * t[1] - t1[1] * t[0]) > 0.3 * np.linalg.norm(t1) * np.linalg.norm(t):
+            return t1, t
+    return None
+def smooth_fill(img, hole, known=None, margin=600):
+    """the hole's neighbourhood only (its box + margin px): the light far away does not reach it anyway"""
+    if not hole.any():
+        return img.copy()
+    ys, xs = np.nonzero(hole)
+    y0, y1 = max(0, ys.min() - margin), min(hole.shape[0], ys.max() + margin + 1)
+    x0, x1 = max(0, xs.min() - margin), min(hole.shape[1], xs.max() + margin + 1)
+    if (y1 - y0) * (x1 - x0) < 0.8 * hole.size:
+        out = img.copy()
+        kn = None if known is None else known[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = _smooth_fill(img[y0:y1, x0:x1], hole[y0:y1, x0:x1], kn)
+        return out
+    return _smooth_fill(img, hole, known)
+def _smooth_fill(img, hole, known=None):
+    """the fallback: the seen surroundings' light continued into the hole (normalised convolution), no detail"""
+    have = (known if known is not None else ~hole).astype(np.float32)   # never the black of other holes
+    f = img.astype(np.float32)
+    out = f.copy()
+    todo = hole.copy()
+    H, W = hole.shape
+    for sig in (4, 16, 64, 256):
+        q = max(1, sig // 4)                            # wide blurs on a reduced image (sigma 4 there): same light, far less work
+        if q > 1:
+            sh = (max(1, W // q), max(1, H // q))
+            fs = cv2.resize(f * have[..., None], sh, interpolation=cv2.INTER_AREA); hs = cv2.resize(have, sh, interpolation=cv2.INTER_AREA)
+            num = cv2.resize(cv2.GaussianBlur(fs, (0, 0), 4), (W, H), interpolation=cv2.INTER_LINEAR)
+            den = cv2.resize(cv2.GaussianBlur(hs, (0, 0), 4), (W, H), interpolation=cv2.INTER_LINEAR)[..., None]
+        else:
+            num = cv2.GaussianBlur(f * have[..., None], (0, 0), sig)
+            den = cv2.GaussianBlur(have, (0, 0), sig)[..., None]
+        est = num / np.maximum(den, 1e-4)
+        take = todo & (den[..., 0] > 0.02)
+        out[take] = est[take]
+        todo &= ~take
+        if not todo.any():
+            break
+    if todo.any():                                     # far from anything seen: the surface's mean colour, never black
+        src = (known if known is not None else ~hole)
+        out[todo] = f[src].mean(0) if src.any() else 128
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 SHRINK, MARGIN = 0.015, 0.012
 EDGE, PROUD = 0.004, 0.003
 HELD, HELD_CELL, HELD_NEAR = 0.25, 0.05, 0.10
