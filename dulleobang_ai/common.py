@@ -142,6 +142,393 @@ def main_render_eval():
 
 SCENES = Path(ART + '/scenes')
 WEB = Path(ART + '/web/pointmesh')
+def floor_plane(v):
+    """The floor n.x + d = 0 (n up) fitted to the vertices within 4 cm of the lowest percentile, and its axes e1, e2
+    (the same convention as texture_inpaint's plane images)."""
+    z0 = np.percentile(v[:, 2], 1)
+    p = v[np.abs(v[:, 2] - z0) < 0.04]
+    for _ in range(3):
+        c = p.mean(0)
+        n = np.linalg.svd(p - c, full_matrices=False)[2][2]
+        n = n if n[2] > 0 else -n
+        d = -n @ c
+        p = v[np.abs(v @ n + d) < 0.02]
+    e1 = np.cross(n, [1.0, 0, 0]); e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    return n, d, e1, e2, p
+def rectify(i, rows, bundle, masks, c2w, K, n, d, e1, e2, lo, px, shape, a):
+    """Photo i on the floor grid: (y0, x0, rgb uint8, valid bool, score float32) for its bounding box, or None."""
+    R, c = c2w[i][:3, :3], c2w[i][:3, 3]
+    h = float(n @ c + d)
+    if h < 0:                                                          # the camera on the plane's back side: flip
+        n, d, h = -n, -d, -h
+    if not 0.3 < h < (2.5 if a.kind == 'floor' else 6.0):
+        return None
+    # floor points the photo can see: corners of the image hit on the plane
+    Ki = K[i]
+    cs = []
+    for gx, gy in ((0, 0), (959, 0), (0, 719), (959, 719), (480, 360)):
+        ray = R @ np.array([(gx - Ki[0, 2]) / Ki[0, 0], (gy - Ki[1, 2]) / Ki[1, 1], 1.0])
+        den = n @ ray
+        t = -h / den if den < -1e-3 else 6.0                              # rays above the horizon: clip at 6 m
+        t = min(t, 6.0)
+        q = c + t * ray
+        cs.append([(q - lo[0] * e1 - lo[1] * e2) @ e1, (q - lo[0] * e1 - lo[1] * e2) @ e2])
+    cs = np.array(cs) / px
+    x0, y0 = max(0, int(cs[:, 0].min())), max(0, int(cs[:, 1].min()))
+    x1, y1 = min(shape[1], int(cs[:, 0].max()) + 1), min(shape[0], int(cs[:, 1].max()) + 1)
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return None
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    a1 = lo[0] + xx * px; a2 = lo[1] + yy * px
+    pts = a1[..., None] * e1 + a2[..., None] * e2 - d * n                 # on the plane
+    cam = (pts - c) @ R
+    zc = cam[..., 2]
+    front = zc > 0.15
+    zs = np.where(front, zc, 1.0)
+    mx = (cam[..., 0] / zs * Ki[0, 0] + Ki[0, 2]).astype(np.float32)
+    my = (cam[..., 1] / zs * Ki[1, 1] + Ki[1, 2]).astype(np.float32)
+    inside = front & (mx > 4) & (my > 4) & (mx < 955) & (my < 715)
+    if inside.sum() < 2000:
+        return None
+    rgb = cv2.cvtColor(cv2.imread(str(bundle / 'capture' / rows[i]['rgb'])), cv2.COLOR_BGR2RGB)
+    sx = rgb.shape[1] / 960.0
+    out = cv2.remap(rgb, (mx + 0.5) * sx - 0.5, (my + 0.5) * sx - 0.5, cv2.INTER_LINEAR, borderValue=0)
+    mk = cv2.imread(str(masks / f'{i:04d}.png'), 0)
+    if mk is not None:
+        mk = cv2.dilate(mk, np.ones((9, 9), np.uint8))
+        inside &= cv2.remap(mk, mx, my, cv2.INTER_NEAREST) < 128
+    dep = cv2.imread(str(bundle / 'capture' / rows[i]['depth']), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+    ds = dep.shape[1] / 960.0
+    dz = cv2.remap(dep, (mx + 0.5) * ds - 0.5, (my + 0.5) * ds - 0.5, cv2.INTER_NEAREST)
+    # something stands between the camera and the floor when LiDAR says it is clearly nearer than the plane
+    # (a grazing floor reads a little far or near, so only a clear 6 % / 8 cm shortfall counts)
+    inside &= ~((dz > 0) & (dz < zc - np.maximum(0.08, 0.06 * zc)))
+    if a.kind != 'floor':                                              # a wall seen through glass / a door: not the wall
+        inside &= ~((dz > 0) & (dz > zc + np.maximum(0.08, 0.06 * zc)))
+    ray_dir = (pts - c) / np.linalg.norm(pts - c, axis=-1, keepdims=True)
+    cosi = np.abs(ray_dir @ n)
+    inside &= cosi > a.min_cos
+    dist = np.linalg.norm(pts - c, axis=-1)
+    # px footprint of one photo pixel on the floor (smaller = sharper): dist / (f cos)
+    foot = dist / (Ki[0, 0] * np.maximum(cosi, 1e-3))
+    score = (1.0 / foot) * cosi                                        # resolution, then head-on
+    # glare: bright and grey compared with the floor colour around it
+    hsv = cv2.cvtColor(out, cv2.COLOR_RGB2HSV).astype(np.float32)
+    glare = (hsv[..., 2] > 200) & (hsv[..., 1] < 70)
+    glare = cv2.dilate(glare.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    score = np.where(glare, score * 0.05, score)
+    # far from the photo border: lens shading and rolling shutter are worst there
+    border = np.minimum.reduce([mx, my, 959 - mx, 719 - my]) / 60.0
+    score *= np.clip(border, 0.2, 1.0)
+    inside = cv2.erode(inside.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    return y0, x0, out, inside, np.where(inside, score, 0).astype(np.float32)
+def highpass(rgb):
+    g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    return g - cv2.GaussianBlur(g, (0, 0), 6)
+def pair_shift(A, B):
+    """Shift of B relative to A (where B's content sits in A's frame minus where it sits in B's) on their overlap."""
+    (ya, xa, ra, va, _), (yb, xb, rb, vb, _) = A, B
+    y0, x0 = max(ya, yb), max(xa, xb)
+    y1, x1 = min(ya + va.shape[0], yb + vb.shape[0]), min(xa + va.shape[1], xb + vb.shape[1])
+    if y1 - y0 < 64 or x1 - x0 < 64:
+        return None
+    m = va[y0 - ya:y1 - ya, x0 - xa:x1 - xa] & vb[y0 - yb:y1 - yb, x0 - xb:x1 - xb]
+    if m.sum() < 8000:
+        return None
+    ga = highpass(ra[y0 - ya:y1 - ya, x0 - xa:x1 - xa]); gb = highpass(rb[y0 - yb:y1 - yb, x0 - xb:x1 - xb])
+    w = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 4)
+    ga, gb = ga * w, gb * w
+    (dx, dy), resp = cv2.phaseCorrelate(gb.astype(np.float64), ga.astype(np.float64))
+    return dx, dy, resp, int(m.sum())
+def build(a, name, kind, n, d, e1, e2, lo, W, H, out_path, t0):
+    a.kind = kind
+    print(f'{name}: plane n {np.round(n, 4)} d {d:.4f}, {W} x {H} px at {a.px * 1000:.0f} mm', flush=True)
+    bundle = SCENES / f'{a.capture}_960_rgbd'
+    rows = json.loads((bundle / 'capture/frames.json').read_text())
+    masks = SCENES / f'{a.capture}_mesh/ws_scene/masks_sam3/occluders_boxes'
+    z = np.load(a.poses)
+    c2w, K = z['c2w'], z['K']
+    ids = [i for i in range(0, len(c2w), a.every) if a.holdout <= 0 or i % a.holdout != 0]
+    views = {}
+    for i in ids:
+        r = rectify(i, rows, bundle, masks, c2w, K, n, d, e1, e2, lo, a.px, (H, W), a)
+        if r is not None:
+            views[i] = r
+    print(f'{name}: {len(views)} photos see it  {time.time() - t0:.0f}s', flush=True)
+    if len(views) < a.min_photos:
+        print(f'{name}: fewer than {a.min_photos} photos, left to the bake', flush=True)
+        return
+    # pairwise registration on the overlaps
+    keys = sorted(views)
+    boxes = {i: (views[i][0], views[i][1], views[i][0] + views[i][3].shape[0], views[i][1] + views[i][3].shape[1]) for i in keys}
+    pairs = []
+    for ai, i in enumerate(keys):
+        for j in keys[ai + 1:]:
+            bi, bj = boxes[i], boxes[j]
+            if min(bi[2], bj[2]) - max(bi[0], bj[0]) < 64 or min(bi[3], bj[3]) - max(bi[1], bj[1]) < 64:
+                continue
+            r = pair_shift(views[i], views[j])
+            if r is not None and r[2] > 0.08 and np.hypot(r[0], r[1]) < 0.15 / a.px:
+                pairs.append((i, j, *r))
+    if len(pairs) == 0:                                               # too few photos overlap on this plane
+        print(f'{name}: no registered pairs, skipped', flush=True)
+        return
+    sh = np.array([np.hypot(p[2], p[3]) for p in pairs]) * a.px * 1000
+    print(f'{len(pairs)} registered pairs  {time.time() - t0:.0f}s; photo-to-photo offset on the floor: '
+          f'median {np.median(sh):.1f} mm, p75 {np.percentile(sh, 75):.1f}, p90 {np.percentile(sh, 90):.1f}, max {sh.max():.1f}', flush=True)
+    if a.measure_only or len(pairs) == 0:
+        return
+    # one shift per photo: least squares  s_j - s_i = -(measured)  (weights = response x overlap), mean shift 0
+    idx = {k: q for q, k in enumerate(keys)}
+    rows_A, rhs, wts = [], [], []
+    for i, j, dx, dy, resp, ov in pairs:
+        r = np.zeros(len(keys)); r[idx[j]] = 1; r[idx[i]] = -1
+        rows_A.append(r); rhs.append((dx, dy)); wts.append(resp * np.sqrt(ov))
+    A = np.array(rows_A); bv = np.array(rhs); wv = np.array(wts)[:, None]
+    A = np.vstack([A * wv, np.ones((1, len(keys))) * wv.max()]); bv = np.vstack([bv * wv, [[0, 0]]])
+    s = np.zeros((len(keys), 2))
+    for it in range(3):                                                # re-weight away the bad pairs (wrong peaks)
+        s = np.linalg.lstsq(A, bv, rcond=None)[0]
+        res = np.linalg.norm(A[:-1] @ s - bv[:-1], axis=1) / wv[:, 0]
+        k = np.where(res > max(2.0, 3 * np.median(res)), 0.0, 1.0)[:, None]
+        A[:-1] *= np.where(k > 0, 1, 1e-3); bv[:-1] *= np.where(k > 0, 1, 1e-3)
+    sh2 = []
+    for i, j, dx, dy, resp, ov in pairs:
+        sh2.append(np.hypot(dx - (s[idx[j], 0] - s[idx[i], 0]), dy - (s[idx[j], 1] - s[idx[i], 1])))
+    sh2 = np.array(sh2) * a.px * 1000
+    print(f'after one shift per photo: residual median {np.median(sh2):.1f} mm, p90 {np.percentile(sh2, 90):.1f}; '
+          f'photo shifts median {np.median(np.linalg.norm(s, axis=1)) * a.px * 1000:.1f} mm', flush=True)
+    if np.median(sh2) > 5.0:                                           # plain paint: the matches are noise, keep the poses
+        s[:] = 0
+        print(f'{name}: registration not trusted (residual median {np.median(sh2):.1f} mm), photos left where the poses put them', flush=True)
+    # mosaic: per pixel the best-scoring photo (after its shift), seams hidden by pyramid blending of the labels
+    best = np.zeros((H, W), np.float32); lab = np.full((H, W), -1, np.int32)
+    for q, i in enumerate(keys):
+        y0, x0, rgb, val, sc = views[i]
+        M = np.float32([[1, 0, s[q, 0]], [0, 1, s[q, 1]]])                 # content moves by +s in the floor frame
+        h_, w_ = val.shape
+        sc = cv2.warpAffine(sc, M, (w_, h_), flags=cv2.INTER_NEAREST)
+        sub = best[y0:y0 + h_, x0:x0 + w_]
+        hit = sc > sub
+        sub[hit] = sc[hit]; lab[y0:y0 + h_, x0:x0 + w_][hit] = q
+    lab_s = cv2.medianBlur(lab.astype(np.float32), 5).astype(np.int32)  # no single-pixel islands
+    lab = np.where(lab >= 0, lab_s, -1)
+    levels = 5
+    def pyr(img):
+        g = [img]
+        for _ in range(levels):
+            g.append(cv2.pyrDown(g[-1]))
+        return g
+    Hp, Wp = (H + 31) // 32 * 32, (W + 31) // 32 * 32
+    acc = None; wsum = None
+    for q in np.unique(lab[lab >= 0]):
+        i = keys[q]
+        y0, x0, rgb, val, sc = views[i]
+        M = np.float32([[1, 0, s[q, 0]], [0, 1, s[q, 1]]])
+        h_, w_ = val.shape
+        im = np.zeros((Hp, Wp, 3), np.float32); vm = np.zeros((Hp, Wp), np.float32)
+        im[y0:y0 + h_, x0:x0 + w_] = cv2.warpAffine(rgb, M, (w_, h_), flags=cv2.INTER_LINEAR).astype(np.float32) / 255
+        vm[y0:y0 + h_, x0:x0 + w_] = cv2.warpAffine(val.astype(np.uint8), M, (w_, h_), flags=cv2.INTER_NEAREST)
+        lm = np.zeros((Hp, Wp), np.float32); lm[:H, :W] = (lab == q)
+        # the label mask's pyramid (soft at coarse levels); the image's Laplacian pyramid, filled outside its valid
+        # area by pushing its own colours outward so the soft seam never mixes in black
+        fill = cv2.inpaint((im * 255).astype(np.uint8), ((vm == 0) & (cv2.dilate(lm, np.ones((65, 65), np.uint8)) > 0)).astype(np.uint8), 5, cv2.INPAINT_TELEA).astype(np.float32) / 255
+        gi = pyr(fill); gm = pyr(lm)
+        lp = [gi[k] - cv2.pyrUp(gi[k + 1], dstsize=gi[k].shape[1::-1]) for k in range(levels)] + [gi[levels]]
+        if acc is None:
+            acc = [np.zeros_like(x) for x in lp]; wsum = [np.zeros(x.shape[:2], np.float32) for x in lp]
+        for k in range(levels + 1):
+            acc[k] += lp[k] * gm[k][..., None]; wsum[k] += gm[k]
+    lp = [acc[k] / np.maximum(wsum[k], 1e-6)[..., None] for k in range(levels + 1)]
+    out = lp[levels]
+    for k in range(levels - 1, -1, -1):
+        out = cv2.pyrUp(out, dstsize=lp[k].shape[1::-1]) + lp[k]
+    out = np.clip(out[:H, :W], 0, 1)
+    have = lab >= 0
+    # the floor region: what was seen, its holes closed (clutter, chair feet); clutter on it (metal legs, cables) and the
+    # holes are filled by LaMa from the sharp registered floor around them, which carries the plank seams straight on
+    reg = cv2.morphologyEx(have.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((int(0.25 / a.px) | 1,) * 2, np.uint8))
+    cnt, _ = cv2.findContours(reg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    region = np.zeros_like(reg)
+    for cc in cnt:
+        if cv2.contourArea(cc) * a.px ** 2 > 0.5:
+            cv2.drawContours(region, [cc], -1, 1, -1)
+    region = region > 0
+    hole = region & (~have | (clutter(out, have, a.px) if kind == 'floor' else False))
+    if a.lama and kind == 'floor' and hole.any():
+        import torch
+        from .fill import LAMA, lama_fill
+        lama = torch.jit.load(LAMA, map_location='cuda').eval()
+        out = np.where(region[..., None], lama_fill(lama, out.astype(np.float32), hole, 'cuda'), out)
+        print(f'LaMa refilled {hole.sum() / region.sum():.3f} of the floor (holes + clutter)', flush=True)
+    have = region if kind == 'floor' else have      # walls / ceiling: only what was seen (unseen keeps the texture)
+    np.savez_compressed(out_path, image=(np.clip(out, 0, 1) * 255).astype(np.uint8), have=have, n=n, d=d, e1=e1, e2=e2, lo=np.array(lo), px=a.px, kind=kind)
+    cv2.imwrite(str(Path(out_path).with_suffix('.jpg')), cv2.cvtColor((out * have[..., None] * 255).astype(np.uint8), cv2.COLOR_RGB2BGR))
+    print(f'{have.mean():.2f} of the floor box from {len(np.unique(lab[have]))} photos -> {out_path}  {time.time() - t0:.0f}s')
+def planes(v, capture, which, front=()):
+    """(name, kind, n, d, e1, e2, vertices on it) of the floor, the ceiling and each RoomPlan wall, fitted to the shell."""
+    out = []
+    if 'floor' in which:
+        n, d, e1, e2, p = floor_plane(v)
+        out.append(('floor', 'floor', n, d, e1, e2, p))
+    if 'ceiling' in which:
+        # the ceiling: the height where most up / down-facing area sits in the top 40 cm (a high object's top under
+        # the 99th percentile caught it once)
+        top = v[:, 2] > np.percentile(v[:, 2], 99) - 0.4
+        hist, edges = np.histogram(v[top, 2], bins=80)
+        z1 = float(edges[np.argmax(hist)] + (edges[1] - edges[0]) / 2)
+        p = v[np.abs(v[:, 2] - z1) < 0.04]
+        for _ in range(3):
+            c = p.mean(0); n = np.linalg.svd(p - c, full_matrices=False)[2][2]; n = n if n[2] > 0 else -n; d = -n @ c
+            p = v[np.abs(v @ n + d) < 0.02]
+        e1 = np.cross(n, [1.0, 0, 0]); e1 /= np.linalg.norm(e1)
+        out.append(('ceiling', 'ceiling', n, d, e1, np.cross(n, e1), p))
+    if 'walls' in which:
+        src = Path(json.loads((SCENES / f'{capture}_960_rgbd/scene.json').read_text())['source'])
+        rp = json.loads((src / 'roomplan.json').read_text())
+        A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]               # ARKit -> bundle (z up)
+        for k, w in enumerate(rp['walls']):
+            M = A @ np.array(w['transform']).reshape(4, 4).T
+            n = M[:3, 2]; n = n / np.linalg.norm(n); d = -n @ M[:3, 3]
+            loc = (np.c_[v, np.ones(len(v))] @ np.linalg.inv(M).T)[:, :3]
+            hw = np.array(w['dimensions'][:2]) / 2
+            ext = (np.abs(loc[:, 0]) < hw[0] + 0.05) & (np.abs(loc[:, 1]) < hw[1] + 0.05)
+            for tol in (0.08, 0.03, 0.02):                              # RoomPlan walls are cm off: refit to the shell
+                p = v[ext & (np.abs(v @ n + d) < tol)]
+                if len(p) < 500:
+                    break
+                c = p.mean(0); m = np.linalg.svd(p - c, full_matrices=False)[2][2]; m = m * np.sign(m @ n); n, d = m, -m @ c
+            if len(p) < 500:
+                continue
+            e1 = np.cross(n, [0, 0, 1.0]); e1 /= np.linalg.norm(e1)
+            out.append((f'wall{k}', 'wall', n, d, e1, np.cross(n, e1), p))
+            # the other face of a partition (the bathroom side of the wall between it and the room): a sheet of shell
+            sgn = 1.0 if k in front else -1.0
+            sd = (v[ext] @ n + d) * -sgn                                # as if behind: -0.25 .. -0.04
+            back = v[ext][(sd < -0.04) & (sd > -0.25)]
+            if len(back) > 3000:
+                hist, edges = np.histogram((back @ n + d) * -sgn, bins=42, range=(-0.25, -0.04))
+                j = int(np.argmax(hist)); zb = (edges[j] + edges[j + 1]) / 2
+                q = back[np.abs((back @ n + d) * -sgn - zb) < 0.015]
+                if len(q) > 2000:
+                    along = q @ e1; up = q[:, 2]
+                    if np.ptp(np.percentile(along, [2, 98])) > 0.5 and np.ptp(np.percentile(up, [2, 98])) > 1.0:
+                        for tol in (0.03, 0.02):
+                            c = q.mean(0); m = np.linalg.svd(q - c, full_matrices=False)[2][2]; m = sgn * m * np.sign(m @ n)
+                            nb, db = m, -m @ c
+                            q = v[ext & (np.abs(v @ nb + db) < tol)]
+                        if len(q) > 2000:
+                            eb = np.cross(nb, [0, 0, 1.0]); eb /= np.linalg.norm(eb)
+                            # cut where another RoomPlan wall meets this face (the bathroom's end wall): each side is its
+                            # own plane (wall12b, wall12c, ...) - the bathroom's side tile, the kitchen's side paint
+                            cuts = []
+                            for k2, w2 in enumerate(rp['walls']):
+                                if k2 == k:
+                                    continue
+                                M2 = A @ np.array(w2['transform']).reshape(4, 4).T; n2 = M2[:3, 2] / np.linalg.norm(M2[:3, 2])
+                                if abs(n2 @ nb) > 0.3:
+                                    continue
+                                ends2 = [M2[:3, 3] - M2[:3, 0] * w2['dimensions'][0] / 2, M2[:3, 3] + M2[:3, 0] * w2['dimensions'][0] / 2]
+                                if min(abs(e_ @ nb + db) for e_ in ends2) < 0.3:   # it reaches this face
+                                    cuts.append(float(M2[:3, 3] @ eb))
+                            al_ = q @ eb; bounds = [-np.inf] + sorted(c_ for c_ in cuts if al_.min() + 0.3 < c_ < al_.max() - 0.3) + [np.inf]
+                            for j_, (b0, b1) in enumerate(zip(bounds[:-1], bounds[1:])):
+                                qs = q[(al_ > b0) & (al_ < b1)]
+                                if len(qs) > 1500:
+                                    out.append((f'wall{k}' + 'bcdefg'[j_], 'wall', nb, db, eb, np.cross(nb, eb), qs))
+    return out
+def main_floor_mosaic():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--poses', required=True)
+    ap.add_argument('--out', required=True, help='floor: this .npz; other planes: <stem>_<plane>.npz next to it')
+    ap.add_argument('--planes', default='floor', help='comma list of floor, ceiling, walls')
+    ap.add_argument('--min-photos', type=int, default=60, help='a plane fewer photos see is left to the bake (a sparse mosaic '
+                    'of few photos did worse than the blended bake on the one-room)')
+    ap.add_argument('--only', default='', help='comma list of plane names (floor, ceiling, wall3, ...) to build')
+    ap.add_argument('--px', type=float, default=0.004)
+    ap.add_argument('--every', type=int, default=2)
+    ap.add_argument('--min-cos', type=float, default=0.45, help='views more grazing than this never paint the plane')
+    ap.add_argument('--holdout', type=int, default=8, help='skip every n-th photo (the evaluation views)')
+    ap.add_argument('--measure-only', action='store_true')
+    ap.add_argument('--lama', type=int, default=1, help='1: fill holes and clutter on the floor with LaMa (GPU)')
+    a = ap.parse_args()
+    if not Path(a.out).is_absolute():                                  # a bare name lives with the capture's other files
+        a.out = str(WEB / a.capture / a.out)
+    t0 = time.time()
+    v, f, _ = read_glb(WEB / a.capture / a.mesh)
+    v = v.astype(np.float64)
+    for name, kind, n, d, e1, e2, fp in planes(v, a.capture, a.planes.split(',')):
+        if a.only and name not in a.only.split(','):
+            continue
+        p1, p2 = fp @ e1, fp @ e2
+        lo = (np.percentile(p1, 0.2) - 0.1, np.percentile(p2, 0.2) - 0.1)
+        W = int((np.percentile(p1, 99.8) + 0.1 - lo[0]) / a.px); H = int((np.percentile(p2, 99.8) + 0.1 - lo[1]) / a.px)
+        out = a.out if kind == 'floor' else str(Path(a.out).with_name(Path(a.out).stem + f'_{name}.npz'))
+        build(a, name, kind, n, d, e1, e2, lo, W, H, out, t0)
+def clutter(img, have, px):
+    """Things left on a coloured floor (metal chair legs, black cables, white paper): pixels much greyer or much darker
+    than the floor around them (a 15 cm neighbourhood), grown by 1.5 cm. Only on a clearly coloured floor (wood); a grey
+    floor (carpet, concrete) gets no colour test."""
+    hsv = cv2.cvtColor((np.clip(img, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2HSV).astype(np.float32)
+    sat, val = hsv[..., 1], hsv[..., 2]
+    if np.median(sat[have]) < 25:                                       # a grey floor (carpet, concrete): no colour test
+        return np.zeros_like(have)
+    k = int(0.15 / px) | 1
+    hv = have.astype(np.float32)
+    msat = cv2.blur(sat * hv, (k, k)) / np.maximum(cv2.blur(hv, (k, k)), 1e-3)
+    mval = cv2.blur(val * hv, (k, k)) / np.maximum(cv2.blur(hv, (k, k)), 1e-3)
+    # metal (chair legs, socket lids): clearly greyer and either darker or shinier than the floor round it
+    bad = have & (((sat < 0.45 * msat) & ((val < 0.85 * mval) | (val > 1.15 * mval))) | (val < 0.5 * mval))
+    # faint ghosts (a chair leg half blended into the floor): thin (< 3 cm) lines that are clearly less saturated than
+    # the floor around them; plank seams are thin too but keep the wood's colour, so they stay
+    desat = np.clip(msat - sat, 0, None) * have
+    kt = int(0.03 / px) | 1
+    thin = cv2.morphologyEx(desat, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
+    bad |= have & (thin > 0.3 * msat) & (sat < 0.8 * msat)
+    # pale streaks (a chair leg seen at a slant, blended in as a whitish band up to 8 cm wide): paler and brighter
+    kw = int(0.08 / px) | 1
+    wide = cv2.morphologyEx(desat, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, kw)))
+    bad |= have & (wide > 0.25 * msat) & (sat < 0.75 * msat) & (val > 1.03 * mval)
+    # dark cords and leg shadows: thin lines clearly darker than around them, wider than a plank seam (1-2 mm)
+    dark = cv2.morphologyEx(val * have, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
+    dk = (have & (dark > 0.18 * mval)).astype(np.uint8)
+    dk = cv2.morphologyEx(dk, cv2.MORPH_OPEN, np.ones((max(2, int(0.006 / px)),) * 2, np.uint8))
+    bad |= dk > 0
+    # a colour the floor does not have (the orange walls mirrored in the gloss, a red sticker): chroma far past the
+    # floor's own spread, in pieces smaller than half a square metre (a rug or another material is larger and stays)
+    lab = cv2.cvtColor((np.clip(img, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2LAB).astype(np.float32)
+    chroma = np.hypot(lab[..., 1] - 128, lab[..., 2] - 128)
+    c0, c90 = np.median(chroma[have]), np.percentile(chroma[have], 90)
+    odd = (have & (chroma > c90 + max(12.0, 2 * (c90 - c0)))).astype(np.uint8)
+    odd = cv2.morphologyEx(odd, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n_, lab_, st_, _ = cv2.connectedComponentsWithStats(odd)
+    small = np.zeros(n_, bool); small[1:] = st_[1:, 4] * px * px < 0.5
+    bad |= small[lab_]
+    k3 = int(0.30 / px) | 1
+    msat3 = cv2.blur(sat * hv, (k3, k3)) / np.maximum(cv2.blur(hv, (k3, k3)), 1e-3)
+    mval3 = cv2.blur(val * hv, (k3, k3)) / np.maximum(cv2.blur(hv, (k3, k3)), 1e-3)
+    sat_s = cv2.GaussianBlur(sat, (0, 0), 0.01 / px); val_s = cv2.GaussianBlur(val, (0, 0), 0.01 / px)
+    pale = (have & (sat_s < 0.75 * msat3) & (val_s > 1.04 * mval3)).astype(np.uint8)
+    n_, lab_, st_, _ = cv2.connectedComponentsWithStats(pale)
+    a_ = st_[:, 4] * px * px
+    okb = np.zeros(n_, bool); okb[1:] = (a_[1:] >= 2e-3) & (a_[1:] <= 4e-2)
+    bad |= okb[lab_]
+    # short brown streaks (a cable or a leg's edge, darker and more saturated than the wood round it)
+    streak = (have & (dark > 0.10 * mval) & (sat > 1.25 * msat)).astype(np.uint8)
+    streak = cv2.morphologyEx(streak, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    bad |= streak > 0
+    # specks (grain, a pore, noise) are not things: pieces under 4 cm2 go, then a 1 cm margin
+    n_, lab_, st_, _ = cv2.connectedComponentsWithStats(bad.astype(np.uint8))
+    keep = np.zeros(n_, bool); keep[1:] = st_[1:, 4] * px * px >= 4e-4
+    bad = keep[lab_].astype(np.uint8)
+    return cv2.dilate(bad, np.ones((int(0.01 / px) * 2 + 1,) * 2, np.uint8)) > 0
+
+
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
 PW, PH = 1920, 1440
 def clip_matrix(K, w2c, W, H, near=0.05, far=50.0):
     fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
@@ -354,7 +741,7 @@ def main_texture_bake():
     print(f'wrote {out}  {out.stat().st_size / 2 ** 20:.0f} MB  {time.time() - t0:.0f}s')
 
 
-COMMANDS = {'render_eval': main_render_eval, 'texture_bake': main_texture_bake}
+COMMANDS = {'render_eval': main_render_eval, 'floor_mosaic': main_floor_mosaic, 'texture_bake': main_texture_bake}
 
 
 def main():

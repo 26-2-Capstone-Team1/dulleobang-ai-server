@@ -11,6 +11,7 @@ import os
 import sys
 import time
 
+from scipy import ndimage
 import cv2
 import numpy as np
 import nvdiffrast.torch as dr
@@ -19,7 +20,7 @@ import open3d.core as o3c
 import torch
 import trimesh
 
-from .common import clip_matrix, load_mesh
+from .common import floor_plane, planes, clip_matrix, load_mesh
 from .util import write_glb, read_glb, boxes, write_glb_multi
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
@@ -366,6 +367,293 @@ def main_shell_floating():
     dropped.sort(reverse=True)
     print(f'floor {floor:+.2f} ceiling {ceil:+.2f}; dropped {len(dropped)} floating pieces, {sum(d[0] for d in dropped):,} faces '
           f'(largest {dropped[:4]}) -> {out}: {int(keep.sum()):,} faces')
+
+
+WEB = Path(ART + '/web/pointmesh')
+CLUTTER_VOTE, CLUTTER_SEEN, CLUTTER_PLANE, CLUTTER_LEAST = 0.6, 3, 0.015, 0.02   # vote share, views, plane distance, smallest piece
+KEEP_CATS = ('bed', 'storage', 'sink', 'refrigerator', 'washerDryer', 'toilet', 'sofa', 'oven', 'stove', 'bathtub', 'fireplace')
+def clutter_faces(capture, v, f, sets, fh, fw, in_open, rp, A_, every=4):
+    """    CLUTTER_SEEN, and CLUTTER_VOTE of them, see it inside a mask; off the floor and walls by CLUTTER_PLANE; not inside a
+    RoomPlan furniture box (a bed's duvet, a shelf's contents stay with their piece); connected pieces of CLUTTER_LEAST m2."""
+    import json as _json
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    S = Path(ART + '/scenes')
+    bundle = S / f'{capture}_960_rgbd' / 'capture'
+    rows = _json.loads((bundle / 'frames.json').read_text())
+    z = np.load(S / f'{capture}_960_rgbd/refine/refined_drop.npz')
+    c2w, K960 = z['c2w'], z['K']
+    masks = S / f'{capture}_mesh/ws_scene/masks_sam3'
+    cen = v[f].mean(1)
+    cand = np.flatnonzero((fh > CLUTTER_PLANE) & (fw > CLUTTER_PLANE) & ~in_open[f].any(1))
+    fc3 = np.c_[cen[cand], np.ones(len(cand))]
+    for o in rp.get('objects', []):
+        c_ = next(iter(o['category']))
+        if c_ in KEEP_CATS:
+            Ti = np.linalg.inv(A_ @ np.array(o['transform']).reshape(4, 4).T); hh = np.array(o['dimensions']) / 2 + 0.03
+            ins = np.all(np.abs((fc3 @ Ti.T)[:, :3]) <= hh, 1)
+            cand, fc3 = cand[~ins], fc3[~ins]
+    P = cen[cand]
+    hit, seen = np.zeros(len(P)), np.zeros(len(P))
+    for i in range(0, len(rows), every):
+        m = None
+        for st in sets:
+            mm = cv2.imread(str(masks / st / f'{i:04d}.png'), 0)
+            if mm is not None:
+                m = mm > 127 if m is None else (m | (mm > 127))
+        if m is None:
+            continue
+        d = cv2.imread(str(bundle / rows[i]['depth']), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+        w2c = np.linalg.inv(c2w[i])
+        X = P @ w2c[:3, :3].T + w2c[:3, 3]
+        zc = np.maximum(X[:, 2], 1e-3)
+        u = K960[i][0, 0] * X[:, 0] / zc + K960[i][0, 2]
+        vv = K960[i][1, 1] * X[:, 1] / zc + K960[i][1, 2]
+        ok = np.flatnonzero((X[:, 2] > 0.2) & (u >= 0) & (u < 960) & (vv >= 0) & (vv < 720))
+        sx, sy = d.shape[1] / 960, d.shape[0] / 720
+        dd = d[(vv[ok] * sy).astype(int), (u[ok] * sx).astype(int)]
+        ok = ok[np.abs(dd - zc[ok]) < 0.05]
+        seen[ok] += 1
+        hit[ok] += m[(vv[ok] * m.shape[0] / 720).astype(int), (u[ok] * m.shape[1] / 960).astype(int)]
+    chosen = cand[(seen >= CLUTTER_SEEN) & (hit >= CLUTTER_VOTE * np.maximum(seen, 1))]
+    out = np.zeros(len(f), bool)
+    if not len(chosen):
+        return out
+    tris = f[chosen]
+    r_ = np.repeat(np.arange(len(chosen)), 3)
+    g = coo_matrix((np.ones(len(r_)), (r_, tris.ravel())), shape=(len(chosen), len(v))).tocsr()
+    lab = connected_components(g @ g.T, directed=False)[1]
+    c = v[tris]
+    ar = np.linalg.norm(np.cross(c[:, 1] - c[:, 0], c[:, 2] - c[:, 0]), axis=1) / 2
+    big = np.bincount(lab, ar) >= CLUTTER_LEAST
+    out[chosen[big[lab]]] = True
+    return out
+def main_shell_declutter():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--max-height', type=float, default=1.2)
+    ap.add_argument('--floor-tol', type=float, default=0.015)
+    ap.add_argument('--wall', type=float, default=0.08)
+    ap.add_argument('--min-area', type=float, default=0.002, help='m2: smaller footprints (a crumb) are left')
+    ap.add_argument('--cell', type=float, default=0.02)
+    ap.add_argument('--platform-area', type=float, default=2.0, help='m2: a level surface this large above the floor (a stage, a '
+                    'raised floor) is structure - it, and the vertical faces at its edge (the step), are never cut; 0: off')
+    ap.add_argument('--boxes', default='', help='comma-separated RoomPlan categories (and "item"): only what lies inside their '
+                    'boxes (+3 cm) is cut; the geometric off-the-wall test is not used (on a room with many short walls it '
+                    'took real wall: RoomPlan walls sit cm off the scan)')
+    ap.add_argument('--built-in', type=float, default=2.0, help='box mode: a RoomPlan object whose top is this high above the floor (m) is built in and stays')
+    ap.add_argument('--box-wall', type=float, default=0.10, help='m: inside a box, faces this close to a wall plane and facing '
+                    'along it are the wall (kept): a desk against the wall must not take the wall with it (zone_clear\'s rule)')
+    ap.add_argument('--extra-boxes', default='', help='object_list.py OBJECTS.json: its movable detected objects (a basket, a bag '
+                    'RoomPlan does not list) are cut like the --boxes')
+    ap.add_argument('--clutter', default='', help='team SAM 3 mask sets (e.g. clutter,things): clothes, bags, a drying rack - '
+                    'faces most photos that see them call so, off the room planes, in pieces of 0.02 m2 or more, go as '
+                    'well (voted on the shell); furniture pieces RoomPlan keeps are not touched')
+    ap.add_argument('--floor-grid', type=int, default=1, help='1: the whole floor laid again as one flat grid of --cell '
+                    'squares on the fitted plane (hole fills leave long slivers there that stretch the texture into lines)')
+    a = ap.parse_args()
+    if a.extra_boxes and not a.boxes:
+        a.boxes = 'item'                               # --extra-boxes works through the box cut: switch it on
+    v, f, col = read_glb(WEB / a.capture / a.mesh)
+    v = v.astype(np.float64)
+    n, d, e1, e2, _ = floor_plane(v)
+    walls = [(nn, dd) for _, _, nn, dd, *_ in planes(v, a.capture, ['walls'])]
+    # the floor's height: the plane fit can settle on a lower layer (TSDF skirts, a wet-look reflection); the floor is
+    fn0 = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]); ar0 = np.linalg.norm(fn0, axis=1) / 2
+    fn0 /= np.maximum(2 * ar0, 1e-12)[:, None]; up0 = fn0 @ n > 0.9; h0 = (v @ n + d)[f].mean(1)
+    sel0 = up0 & (np.abs(h0) < 0.15)
+    if sel0.sum() > 100:
+        hist, edges = np.histogram(h0[sel0], bins=np.arange(-0.15, 0.1501, 0.005), weights=ar0[sel0])
+        mode = float(edges[np.argmax(hist)] + 0.0025)
+        if abs(mode) > 0.005:
+            print(f'floor plane moved {mode * 100:+.1f} cm onto the densest floor layer', flush=True)
+            d -= mode
+    h = v @ n + d
+    wd = np.min([np.abs(v @ nn + dd) for nn, dd in walls], axis=0) if walls else np.full(len(v), 9.0)
+    fh = h[f].mean(1); fw = wd[f].min(1)
+    # windows and glass doors (their panes may sit back in the wall, off the wall plane) are the room, never clutter
+    import json as _json
+    src = Path(_json.loads((Path(ART + '/scenes') / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    rp = _json.loads((src / 'roomplan.json').read_text())
+    A_ = np.eye(4); A_[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    vh = np.c_[v, np.ones(len(v))]
+    in_open = np.zeros(len(v), bool)
+    for w in rp.get('windows', []) + rp.get('doors', []):
+        Ti = np.linalg.inv(A_ @ np.array(w['transform']).reshape(4, 4).T); hh = np.array(w['dimensions']) / 2
+        loc = vh @ Ti.T
+        in_open |= (np.abs(loc[:, 0]) < hh[0] + 0.1) & (np.abs(loc[:, 1]) < hh[1] + 0.1) & (loc[:, 2] > -0.7) & (loc[:, 2] < 0.1)
+    cut = (fh > a.floor_tol) & (fh < a.max_height) & (fw > a.wall) & ~in_open[f].any(1)
+    # platforms (a stage): large level surfaces above the floor, their top faces and the step at their edge stay
+    platform = np.zeros(len(f), bool)
+    furn_xy = None
+    try:                                              # RoomPlan's furniture footprints in the (e1, e2) floor frame
+        boxes_ = []
+        for o in rp.get('objects', []):
+            if 'transform' not in o:
+                continue
+            M_ = A_ @ np.array(o['transform']).reshape(4, 4).T
+            hd = np.array(o['dimensions']) / 2
+            cs = np.array([[x, y, zz, 1] for x in (-hd[0], hd[0]) for y in (-hd[1], hd[1]) for zz in (-hd[2], hd[2])]) @ M_.T
+            boxes_.append(np.c_[cs[:, :3] @ e1, cs[:, :3] @ e2])
+        if boxes_:
+            from matplotlib.path import Path as _P
+            hulls = [_P(b_[cv2.convexHull(b_.astype(np.float32), returnPoints=False).ravel()]) for b_ in boxes_]
+            furn_xy = lambda q: np.any([h.contains_points(q) for h in hulls], axis=0)
+    except Exception as e:                            # noqa: BLE001
+        print(f'furniture footprints unavailable for the platform test: {e}', flush=True)
+    if a.platform_area > 0:
+        pc2 = np.c_[v[f].mean(1) @ e1, v[f].mean(1) @ e2]; lo2 = pc2.min(0); g2 = ((pc2 - lo2) / 0.05).astype(int); sh2 = g2.max(0) + 1
+        upf = up0 & (fh > 0.08) & (fh < a.max_height)
+        for lv in np.arange(0.08, a.max_height, 0.04):
+            band = upf & (np.abs(fh - lv) < 0.03)
+            if band.sum() < 50: continue
+            occ = np.zeros(sh2, bool); occ[g2[band, 0], g2[band, 1]] = True
+            occ = ndimage.binary_closing(occ, iterations=2); lab2, n2 = ndimage.label(occ)
+            for k in range(1, n2 + 1):
+                reg = lab2 == k
+                if reg.sum() * 0.05 ** 2 < a.platform_area: continue
+                inreg = reg[g2[:, 0], g2[:, 1]]
+                # a bed, a table, desks pushed together are furniture, not a stage: a level that lies mostly inside
+                # RoomPlan's furniture boxes is left to the cut
+                if furn_xy is not None:
+                    cells = np.argwhere(reg) * 0.05 + lo2 + 0.025
+                    if furn_xy(cells).mean() > 0.3:
+                        print(f'level {lv * 100:.0f} cm, {reg.sum() * 0.05 ** 2:.1f} m2: inside furniture boxes - not a platform', flush=True)
+                        continue
+                edge = ndimage.binary_dilation(reg, iterations=2) & ~ndimage.binary_erosion(reg, iterations=2)
+                onedge = edge[np.clip(g2[:, 0], 0, sh2[0] - 1), np.clip(g2[:, 1], 0, sh2[1] - 1)]
+                top = inreg & up0 & (np.abs(fh - lv) < 0.05)
+                step = onedge & (np.abs(fn0 @ n) < 0.5) & (fh > -0.02) & (fh < lv + 0.03)
+                if not top[~platform].any(): continue
+                platform |= top | step
+                print(f'platform at {lv * 100:.0f} cm above the floor: {reg.sum() * 0.05 ** 2:.1f} m2 kept, its step {int(step.sum()):,} faces', flush=True)
+        cut &= ~platform
+    if a.boxes:
+        cats = set(a.boxes.split(','))
+        all_cats = 'all' in cats                       # every RoomPlan object
+        st = _json.loads((src / "roomplan_structure.json").read_text()) if (src / "roomplan_structure.json").exists() else {}
+        objs = list(rp.get('objects', [])) + [o for o in st.get('objects', []) if o.get('category') == 'item' or 'item' in str(o.get('category'))]
+        inbox = np.zeros(len(f), bool)
+        fc3 = np.c_[v[f].mean(1), np.ones(len(f))]
+        ceil_top = np.percentile(fh, 99.5)
+        n_built = 0
+        for o in objs:
+            c_ = o.get('category'); c_ = next(iter(c_)) if isinstance(c_, dict) else c_
+            if (not all_cats and c_ not in cats) or 'transform' not in o:
+                continue
+            M_ = A_ @ np.array(o['transform']).reshape(4, 4).T
+            crn = (np.array([[x, y, z_, 1.0] for x in (-1, 1) for y in (-1, 1) for z_ in (-1, 1)]) * np.r_[np.array(o['dimensions']) / 2, 1]) @ M_.T
+            if (crn[:, :3] @ n + d).max() > min(a.built_in, ceil_top - 0.15):
+                n_built += 1                           # this tall: built in (a closet, a wall panel RoomPlan calls storage)
+                continue
+            Ti = np.linalg.inv(M_); hh = np.array(o['dimensions']) / 2 + 0.03
+            inbox |= np.all(np.abs((fc3 @ Ti.T)[:, :3]) <= hh, 1)
+        print(f'{n_built} RoomPlan objects over {a.built_in:.1f} m: built in, kept', flush=True)
+        if a.extra_boxes:
+            n_x = 0
+            for o in _json.loads(Path(a.extra_boxes).read_text()):
+                if o.get('source') != 'detected' or o.get('fixed', True):
+                    continue
+                yaw = np.radians(o.get('yaw_deg', 0.0)); cy, sy = np.cos(yaw), np.sin(yaw)
+                R = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1.0]])
+                loc = (fc3[:, :3] - np.array(o['centre'])) @ R
+                inbox |= np.all(np.abs(loc) <= np.array(o['size']) / 2 + 0.03, 1); n_x += 1
+            print(f'{n_x} movable objects from the object list cut too', flush=True)
+        # the wall inside a box stays: near a wall plane and parallel to it
+        fnorm = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]); fnorm /= np.maximum(np.linalg.norm(fnorm, axis=1, keepdims=True), 1e-12)
+        on_wall = np.zeros(len(f), bool)
+        for w_ in rp.get('walls', []):                 # RoomPlan walls with their extent (not the endless plane)
+            Mw = A_ @ np.array(w_['transform']).reshape(4, 4).T; hw, hh = np.array(w_['dimensions'][:2]) / 2
+            loc = (fc3 @ np.linalg.inv(Mw).T)[:, :3]
+            nn = Mw[:3, 2] / np.linalg.norm(Mw[:3, 2])
+            on_wall |= (np.abs(loc[:, 2]) < a.box_wall) & (np.abs(loc[:, 0]) < hw + 0.05) & (np.abs(fnorm @ nn) > 0.8)
+        ceil_h = np.percentile(fh, 99.5)                 # a box reaching the ceiling must not take the ceiling
+        on_wall |= (fh > ceil_h - 0.15) & (np.abs(fnorm @ n) > 0.8)
+        cut = inbox & (fh > a.floor_tol) & ~in_open[f].any(1) & ~platform & ~on_wall
+        print(f'cut by boxes {sorted(cats)}: {int(cut.sum()):,} faces', flush=True)
+    if a.clutter:
+        cl = clutter_faces(a.capture, v, f, a.clutter.split(','), fh, fw, in_open, rp, A_)
+        print(f'clutter masks {a.clutter}: {int(cl.sum()):,} faces', flush=True)
+        cut |= cl
+    # whole objects: a cut face's connected neighbours above the floor go too (the top of a post above max height stays)
+    p2 = np.c_[v @ e1, v @ e2]
+    lo = p2.min(0)
+    G = ((p2 - lo) / a.cell).astype(int)
+    shape = G.max(0) + 2
+    foot = np.zeros(shape, bool)
+    fc = G[f].mean(1).astype(int)
+    foot[fc[cut, 0], fc[cut, 1]] = True
+    foot = ndimage.binary_closing(foot, iterations=2)
+    lab, nl = ndimage.label(foot)
+    keep_lab = np.zeros(nl + 1, bool)
+    areas = ndimage.sum(foot, lab, range(1, nl + 1)) * a.cell ** 2
+    keep_lab[1:] = areas >= a.min_area
+    foot = keep_lab[lab]
+    print(f'{nl} footprints, {int(keep_lab.sum())} kept ({areas[keep_lab[1:]].sum():.2f} m2)', flush=True)
+    in_foot = foot[fc[:, 0], fc[:, 1]]
+    remove = (in_foot & (fh < a.max_height) & (fw > a.wall) & ~in_open[f].any(1)) if not (a.boxes or a.clutter) else cut.copy()
+    # the floor faces right under / around it go as well: the new floor replaces them
+    ring = ndimage.binary_dilation(foot, iterations=1)
+    remove |= ring[fc[:, 0], fc[:, 1]] & (np.abs(fh) <= a.floor_tol) & (fw > a.wall)
+    remove &= ~platform
+    print(f'{int(remove.sum()):,} faces removed', flush=True)
+    # new floor: the footprint grown by 3 cm, on the plane, 1 mm low
+    grow = ndimage.binary_dilation(foot, iterations=max(1, int(round(0.03 / a.cell))) + 1)
+    sink = 0.001
+    if a.floor_grid:
+        # every floor face goes; the floor they covered (and the cut footprints) becomes one grid on the plane
+        fn_ = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+        fn_ /= np.maximum(np.linalg.norm(fn_, axis=1, keepdims=True), 1e-12)
+        flo = (np.abs(fh) <= 0.03) & (np.abs(fn_ @ n) > 0.85)
+        # what is left at the floor once its faces go: crumbs (TSDF bumps under 3 cm, slanted bits) within the floor area
+        tri2_all = ((p2[f] - lo) / a.cell).mean(1).astype(int)
+        cover = np.zeros(shape[::-1], np.uint8)                      # rows = second axis
+        tri2 = ((p2[f[flo]] - lo) / a.cell).astype(np.float32)
+        for t in tri2:
+            cv2.fillConvexPoly(cover, np.round(t[:, ::-1][:, ::-1]).astype(np.int32), 1)
+        cover = cover.T.astype(bool)
+        cover = ndimage.binary_closing(cover, iterations=2)
+        cover = ndimage.binary_fill_holes(cover)                      # the floor's own holes too (no fan fills there later)
+        remove |= flo & ~platform
+        in_cover = cover[np.clip(tri2_all[:, 0], 0, cover.shape[0] - 1), np.clip(tri2_all[:, 1], 0, cover.shape[1] - 1)]
+        crumbs = in_cover & (fh > -0.03) & (fh < 0.04) & (fw > a.wall) & ~in_open[f].any(1) & ~flo
+        remove |= crumbs & ~platform
+        print(f'  floor crumbs removed with it: {int(crumbs.sum()):,} faces', flush=True)
+        grow |= cover
+        sink = 0.0
+        print(f'floor grid: {int(flo.sum()):,} floor faces replaced, {cover.sum() * a.cell ** 2:.2f} m2', flush=True)
+    ys = np.argwhere(grow)
+    if len(ys) == 0:
+        write_glb(WEB / a.capture / a.out, v.astype(np.float32), f, col)
+        return
+    idx = -np.ones(shape + 1, int)
+    corners = set()
+    for gx, gy in ys:
+        for dx in (0, 1):
+            for dy in (0, 1):
+                corners.add((gx + dx, gy + dy))
+    corners = np.array(sorted(corners))
+    idx[corners[:, 0], corners[:, 1]] = np.arange(len(corners)) + len(v)
+    q = lo + corners * a.cell
+    nv = q[:, :1] * e1 + q[:, 1:2] * e2 - (d + sink) * n          # on the floor plane (1 mm under it when it only patches)
+    tris = []
+    for gx, gy in ys:
+        a0, a1, a2, a3 = idx[gx, gy], idx[gx + 1, gy], idx[gx + 1, gy + 1], idx[gx, gy + 1]
+        tris += [(a0, a1, a2), (a0, a2, a3)]
+    tris = np.array(tris)
+    # face winding: the new floor faces up like the floor around it
+    t0 = nv[tris[:, 0] - len(v)]; t1 = nv[tris[:, 1] - len(v)]; t2 = nv[tris[:, 2] - len(v)]
+    if np.cross(t1 - t0, t2 - t0)[0] @ n < 0:
+        tris = tris[:, [0, 2, 1]]
+    floor_col = np.median(np.asarray(col)[f[np.abs(fh) <= a.floor_tol].ravel()], 0)
+    f2 = np.concatenate([f[~remove], tris])
+    v2 = np.concatenate([v, nv])
+    c2 = np.concatenate([np.asarray(col), np.tile(floor_col, (len(nv), 1))])
+    used, inv = np.unique(f2, return_inverse=True)                      # drop vertices no face uses
+    write_glb(WEB / a.capture / a.out, v2[used].astype(np.float32), inv.reshape(-1, 3), c2[used])
+    print(f'{len(tris):,} floor faces laid ({grow.sum() * a.cell ** 2:.2f} m2) -> {a.out}')
 
 
 SCENES = Path(ART + '/scenes')
@@ -717,7 +1005,7 @@ def main_zone_clear():
     print(f'{int(drop.sum()):,} faces off the planes in the box removed ({int((inb & par).sum()):,} plane faces kept) -> {out}')
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures, 'opening_clear': main_opening_clear, 'zone_clear': main_zone_clear}
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'shell_declutter': main_shell_declutter, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures, 'opening_clear': main_opening_clear, 'zone_clear': main_zone_clear}
 
 
 def main():
