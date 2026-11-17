@@ -21,7 +21,7 @@ import torch
 import trimesh
 
 from .common import floor_plane, planes, clip_matrix, load_mesh
-from .util import write_glb, read_glb, boxes, write_glb_multi
+from .util import write_glb, read_glb, split_long, boxes, write_glb_multi
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -369,6 +369,109 @@ def main_shell_floating():
           f'(largest {dropped[:4]}) -> {out}: {int(keep.sum()):,} faces')
 
 
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+def vertex_normals(v, f):
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    vn = np.zeros_like(v)
+    for k in range(3):
+        np.add.at(vn, f[:, k], fn)
+    return vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+def fit(v, vn, n0, d0, near, cos_min, extent=None):
+    """Refine plane n.x + d = 0 on vertices within `near` of it with normals along +-n (and inside `extent`)."""
+    n, d = n0 / np.linalg.norm(n0), d0
+    sel = None
+    for _ in range(2):
+        dist = v @ n + d
+        sel = (np.abs(dist) < near) & (np.abs(vn @ n) > cos_min)
+        if extent is not None:
+            sel &= extent
+        if sel.sum() < 500:
+            return None
+        p = v[sel]
+        c = p.mean(0)
+        _, _, vt = np.linalg.svd(p - c, full_matrices=False)
+        m = vt[2] * np.sign(vt[2] @ n)
+        n, d = m, -m @ c
+    sel = (np.abs(v @ n + d) < near) & (np.abs(vn @ n) > cos_min)
+    if extent is not None:
+        sel &= extent
+    return n, d, sel
+def main_shell_planar():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--near', type=float, default=0.03)
+    ap.add_argument('--cos', type=float, default=0.8, help='|vertex normal . plane normal| a vertex needs to be flattened')
+    a = ap.parse_args()
+    v, f, _ = read_glb(WEB / a.capture / a.mesh)
+    v = v.astype(np.float64)
+    vn = vertex_normals(v, f)
+    src = Path(json.loads((SCENES / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    rp = json.loads((src / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]                     # ARKit -> bundle (z up)
+    guesses = [('floor', np.array([0, 0, 1.0]), -np.percentile(v[:, 2], 1), None),
+               ('ceiling', np.array([0, 0, 1.0]), -np.percentile(v[:, 2], 99), None)]
+    for k, w in enumerate(rp['walls']):
+        M = A @ np.array(w['transform']).reshape(4, 4).T
+        n = M[:3, 2]; c = M[:3, 3]
+        loc = (np.c_[v, np.ones(len(v))] @ np.linalg.inv(M).T)[:, :3]
+        hw = np.array(w['dimensions'][:2]) / 2
+        extent = (np.abs(loc[:, 0]) < hw[0] + 0.1) & (np.abs(loc[:, 1]) < hw[1] + 0.1)     # this wall, not its neighbour's plane
+        guesses.append((f'wall{k}', n, -n @ c, extent))
+    fitted = []
+    for name, n0, d0, ext in guesses:
+        r = fit(v, vn, n0, d0, 0.08, a.cos, ext)                    # wide first catch: RoomPlan walls are cm off
+        if r is None:
+            print(f'{name}: too few vertices, left as measured')
+            continue
+        r = fit(v, vn, r[0], r[1], a.near, a.cos, ext)
+        if r is not None:
+            fitted.append((name, n0, *r))
+    # a vertex near two planes (the corner of a wall and the ceiling) is left as measured: pulling it onto either one
+    # tears the texture along the corner
+    count = np.sum([sel for *_, sel in fitted], axis=0)
+    near_any = np.zeros(len(v), int)
+    for name, n0, n, d, sel in fitted:
+        near_any += (np.abs(v @ n + d) < a.near).astype(int)
+    moved = np.zeros(len(v), bool)
+    for name, n0, n, d, sel in fitted:
+        sel = sel & (count == 1) & (near_any == 1)
+        dist = v[sel] @ n + d
+        v[sel] -= dist[:, None] * n
+        moved |= sel
+        tilt = np.degrees(np.arccos(min(1.0, abs(n @ (n0 / np.linalg.norm(n0))))))
+        if not sel.any():                               # every vertex of it is near another plane too
+            print(f'{name}: nothing flattened (all near another plane)')
+            continue
+        print(f'{name}: {int(sel.sum()):,} vertices flattened, moved median {np.median(np.abs(dist)) * 1000:.1f} mm, '
+              f'p95 {np.percentile(np.abs(dist), 95) * 1000:.1f} mm, plane {tilt:.1f} deg from the first guess')
+    # corners: a vertex near two planes goes onto their line, near three onto their point (TSDF leaves a stair along the
+    # wall-ceiling edge otherwise; moving it onto either plane alone tore the texture)
+    planes_ = [(n, d) for _, _, n, d, _ in fitted]
+    nears = np.stack([np.abs(v @ n + d) < a.near for n, d in planes_], 1) if planes_ else np.zeros((len(v), 0), bool)
+    edge = (nears.sum(1) == 2)
+    snapped = 0
+    for i in np.nonzero(edge)[0]:
+        j, k = np.nonzero(nears[i])[0]
+        (n1, d1), (n2, d2) = planes_[j], planes_[k]
+        u = np.cross(n1, n2)
+        if np.linalg.norm(u) < 0.5:                                     # nearly parallel planes: no corner between them
+            continue
+        A_ = np.stack([n1, n2, u]); b_ = np.array([-d1, -d2, u @ v[i]])
+        v[i] = np.linalg.solve(A_, b_)                                  # on both planes, the same place along the edge
+        snapped += 1
+    for i in np.nonzero(nears.sum(1) >= 3)[0]:
+        js = np.nonzero(nears[i])[0][:3]
+        A_ = np.stack([planes_[j][0] for j in js]); b_ = -np.array([planes_[j][1] for j in js])
+        if abs(np.linalg.det(A_)) > 0.3:
+            v[i] = np.linalg.solve(A_, b_); snapped += 1
+    print(f'corner vertices snapped onto their edge / room corner: {snapped:,}')
+    write_glb(WEB / a.capture / a.out, v.astype(np.float32), f, np.full((len(v), 3), 180.0))
+    print(f'{int(moved.sum()):,} of {len(v):,} vertices on a plane -> {a.out}')
+
+
 WEB = Path(ART + '/web/pointmesh')
 CLUTTER_VOTE, CLUTTER_SEEN, CLUTTER_PLANE, CLUTTER_LEAST = 0.6, 3, 0.015, 0.02   # vote share, views, plane distance, smallest piece
 KEEP_CATS = ('bed', 'storage', 'sink', 'refrigerator', 'washerDryer', 'toilet', 'sofa', 'oven', 'stove', 'bathtub', 'fireplace')
@@ -654,6 +757,46 @@ def main_shell_declutter():
     used, inv = np.unique(f2, return_inverse=True)                      # drop vertices no face uses
     write_glb(WEB / a.capture / a.out, v2[used].astype(np.float32), inv.reshape(-1, 3), c2[used])
     print(f'{len(tris):,} floor faces laid ({grow.sum() * a.cell ** 2:.2f} m2) -> {a.out}')
+
+
+WEB = Path(ART + '/web/pointmesh')
+def main_shell_split():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--longest', type=float, default=0.04)
+    a = ap.parse_args()
+    v, f, c = read_glb(WEB / a.capture / a.mesh)
+    n0 = len(f)
+    v2, f2, c2 = split_long(v.astype(np.float64), f.astype(np.int64), np.asarray(c, np.float64), a.longest)
+    write_glb(WEB / a.capture / a.out, v2.astype(np.float32), f2, c2)
+    print(f'{n0:,} -> {len(f2):,} faces (no edge over {a.longest * 100:.0f} cm) -> {a.out}')
+
+
+WEB = Path(ART + '/web/pointmesh')
+def main_shell_crumbs():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--mesh', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--faces', type=int, default=200)
+    ap.add_argument('--near', type=float, default=0.03)
+    a = ap.parse_args()
+    v, f, c = read_glb(WEB / a.capture / a.mesh)
+    v = v.astype(np.float64)
+    n, d, *_ = floor_plane(v)
+    lab = trimesh.graph.connected_component_labels(trimesh.Trimesh(v, f, process=False).face_adjacency, node_count=len(f))
+    sizes = np.bincount(lab)
+    h = v[f].mean(1) @ n + d
+    small = sizes[lab] < a.faces
+    # a piece goes when all of it is within --near of the floor (above or below)
+    hmax = np.zeros(len(sizes)); np.maximum.at(hmax, lab, np.abs(h))
+    drop = small & (hmax[lab] < a.near)
+    keep = ~drop
+    used, inv = np.unique(f[keep], return_inverse=True)
+    write_glb(WEB / a.capture / a.out, v[used].astype(np.float32), inv.reshape(-1, 3), np.asarray(c)[used])
+    print(f'{int(len(np.unique(lab[drop]))):,} floor crumbs, {int(drop.sum()):,} faces dropped -> {a.out}')
 
 
 SCENES = Path(ART + '/scenes')
@@ -1005,7 +1148,7 @@ def main_zone_clear():
     print(f'{int(drop.sum()):,} faces off the planes in the box removed ({int((inb & par).sum()):,} plane faces kept) -> {out}')
 
 
-COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'shell_declutter': main_shell_declutter, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures, 'opening_clear': main_opening_clear, 'zone_clear': main_zone_clear}
+COMMANDS = {'depth_consistency': main_depth_consistency, 'tsdf_gpu': main_tsdf_gpu, 'shell_holes': main_shell_holes, 'shell_floating': main_shell_floating, 'shell_planar': main_shell_planar, 'shell_declutter': main_shell_declutter, 'shell_split': main_shell_split, 'shell_crumbs': main_shell_crumbs, 'fixture_lift': main_fixture_lift, 'shell_fixtures': main_shell_fixtures, 'opening_clear': main_opening_clear, 'zone_clear': main_zone_clear}
 
 
 def main():

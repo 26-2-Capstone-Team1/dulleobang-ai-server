@@ -569,6 +569,42 @@ def built_in(instances, floor):
     return fixed
 
 
+def split_long(vertices, triangles, colours, longest, keep=None):
+    """Every edge longer than `longest` (metres) cut at its middle until none is, the faces round it split to match
+    (one, two or three of its edges cut: 2, 3 or 4 triangles), so no crack opens. The atlas gives each triangle the same
+    10 x 10 texels whatever its size, and quadric decimation leaves a flat wall in triangles up to a metre long: a few
+    With `keep` (vertices, triangles -> a mask of faces), an edge only kept faces share is left; one they share with
+    another face is cut on both sides as any other."""
+    for _ in range(12):
+        edges = np.sort(np.stack([triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]]], 1).reshape(-1, 2), 1)
+        unique, inverse = np.unique(edges, axis=0, return_inverse=True)
+        inverse = inverse.reshape(-1, 3)
+        cut = np.linalg.norm(vertices[unique[:, 0]] - vertices[unique[:, 1]], axis=1) > longest
+        if keep is not None:
+            cut &= np.bincount(inverse[~keep(vertices, triangles)].ravel(), minlength=len(unique)) > 0
+        if not cut.any():
+            break
+        middle = np.full(len(unique), -1)
+        middle[cut] = len(vertices) + np.arange(cut.sum())
+        vertices = np.concatenate([vertices, (vertices[unique[cut, 0]] + vertices[unique[cut, 1]]) / 2])
+        colours = np.concatenate([colours, (colours[unique[cut, 0]] + colours[unique[cut, 1]]) / 2])
+        m = middle[inverse]                                       # T x 3: the middle of edge (0,1), (1,2), (2,0), or -1
+        a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
+        out = [triangles[(m < 0).all(1)]]
+        for turn in range(3):                                     # the corner order that puts the cut edges first
+            ta, tb, tc = [(a, b, c), (b, c, a), (c, a, b)][turn]
+            mab, mbc, mca = m[:, turn], m[:, (turn + 1) % 3], m[:, (turn + 2) % 3]
+            one = (mab >= 0) & (mbc < 0) & (mca < 0)
+            out += [np.stack([ta, mab, tc], 1)[one], np.stack([mab, tb, tc], 1)[one]]
+            two = (mab >= 0) & (mbc >= 0) & (mca < 0)
+            out += [np.stack([ta, mab, tc], 1)[two], np.stack([mab, tb, mbc], 1)[two], np.stack([mab, mbc, tc], 1)[two]]
+        three = (m >= 0).all(1)
+        out += [np.stack([a, m[:, 0], m[:, 2]], 1)[three], np.stack([m[:, 0], b, m[:, 1]], 1)[three],
+                np.stack([m[:, 2], m[:, 1], c], 1)[three], np.stack([m[:, 0], m[:, 1], m[:, 2]], 1)[three]]
+        triangles = np.concatenate(out)
+    return vertices, triangles, colours
+
+
 COMMANDS = {}
 
 
