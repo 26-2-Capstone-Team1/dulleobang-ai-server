@@ -1,6 +1,6 @@
 """Definitions every furniture step shares: the job's error codes, the records passed between steps and the box geometry.
 """
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 import math
 import re
@@ -43,6 +43,32 @@ WARNINGS = (
     'FRAMES_DROPPED', 'DEPTH_UNREADABLE')
 WARNING_LIMIT, WARNING_LENGTH = 30, 120
 _UPPER_SNAKE = re.compile(r'[A-Z][A-Z0-9]*(_[A-Z0-9]+)*\Z')
+class FurnitureError(Exception):
+    """An expected failure of one stage: the job ends with `code` (exit_code 2 or 3, or 1 for INTERNAL_ERROR).
+
+    code     a key of CODES, or INTERNAL_ERROR
+    detail   English, for the logs and error.json's detail (the worker does not send it)
+    stage    where it happened (pipeline.py fills it in when the stage did not)"""
+
+    def __init__(self, code: str, detail: str, message: str | None = None, stage: str | None = None):
+        if code == INTERNAL_ERROR:
+            exit_code, default = EXIT_INTERNAL, INTERNAL_ERROR_MESSAGE
+        elif code in CODES:
+            exit_code, default = CODES[code]
+        else:
+            raise ValueError(f'unknown failure code {code!r}; use one of {sorted(CODES)} or {INTERNAL_ERROR}')
+        message = default if message is None else message
+        if not isinstance(message, str) or not 1 <= len(message) <= MESSAGE_LIMIT:
+            raise ValueError(f'a failure message must be 1-{MESSAGE_LIMIT} characters, got {message!r}')
+        super().__init__(f'{code}: {detail}')
+        self.code, self.detail, self.message, self.stage = code, str(detail), message, stage
+        self.exit_code = exit_code
+        # the backend retries INTERNAL_ERROR too (JobCommandService.java:94-98); the worker sends it with retryable true
+        self.retryable = exit_code == EXIT_RETRY or code == INTERNAL_ERROR
+
+    def to_json(self) -> dict:
+        """error.json: {code, message, detail, stage, retryable}."""
+        return dict(code=self.code, message=self.message, detail=self.detail, stage=self.stage, retryable=self.retryable)
 
 
 OPENGL = np.diag([1., -1., -1., 1.])
@@ -233,6 +259,22 @@ def plain(value):
     if is_dataclass(value):
         return {item.name: plain(getattr(value, item.name)) for item in fields(value)}
     return str(value)
+def _record_json(record, leave_out=(), **extra):
+    """The fields of a record as plain JSON, without `leave_out`, with `extra` added."""
+    out = {item.name: plain(getattr(record, item.name)) for item in fields(record) if item.name not in leave_out}
+    out.update({key: plain(value) for key, value in extra.items()})
+    return out
+@dataclass(eq=False)
+class Floor:
+    """S2/S2b (floor.py): the floor height y in the world and where it came from."""
+    y: float
+    source: str                        # e.g. 'lidar', 'lidar_refined', 'estimated' (floor.py documents its values)
+    tilt_deg: float | None = None      # tilt of the fitted floor plane's normal from +y
+    warnings: list[str] = field(default_factory=list)
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        return _record_json(self)
 
 
 COMMANDS = {}
