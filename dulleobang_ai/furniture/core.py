@@ -69,11 +69,86 @@ class FurnitureError(Exception):
     def to_json(self) -> dict:
         """error.json: {code, message, detail, stage, retryable}."""
         return dict(code=self.code, message=self.message, detail=self.detail, stage=self.stage, retryable=self.retryable)
+def ordered_warnings(codes, limit: int = WARNING_LIMIT) -> list[str]:
+    """Warning codes for furniture.json: each once, most important first (WARNINGS order; codes not listed there come
+    after, in the order first given), at most `limit`. A code that is not UPPER_SNAKE or is longer than 120
+    characters is a bug in the stage that made it: ValueError."""
+    seen = []
+    for code in codes:
+        if not isinstance(code, str) or not _UPPER_SNAKE.match(code) or len(code) > WARNING_LENGTH:
+            raise ValueError(f'warning codes are UPPER_SNAKE, at most {WARNING_LENGTH} characters: {code!r}')
+        if code not in seen:
+            seen.append(code)
+    rank = {code: number for number, code in enumerate(WARNINGS)}
+    first = {code: number for number, code in enumerate(seen)}
+    return sorted(seen, key=lambda code: (rank.get(code, len(WARNINGS)), first[code]))[:limit]
 
 
 OPENGL = np.diag([1., -1., -1., 1.])
 TURN = np.array([[0., -1, 0], [1, 0, 0], [0, 0, 1]])      # camera axes after the image is turned a quarter clockwise
 UP = np.array([0., 1., 0.])
+def to_opencv(T):
+    """OpenGL camera-to-world -> OpenCV camera-to-world (also for a stack of N x 4 x 4)."""
+    return np.asarray(T, float) @ OPENGL
+def camera_axis(T):
+    """Unit optical axis (viewing direction) in the world: -z of the OpenGL camera."""
+    axis = -np.asarray(T, float)[..., :3, 2]
+    return axis / np.linalg.norm(axis, axis=-1, keepdims=True)
+def back_project(z, K, T, mask=None, step=1, return_pixels=False):
+    """World points of a depth map: z in metres along the optical axis (0 or non-finite = no depth), K of that map's
+    resolution, pixel (col j, row i) centred at (j, i). Every `step`-th row and column; `mask` (same shape) limits the
+    pixels. Rows of the result follow the pixels in row-major order. With return_pixels: (points, rows, cols)."""
+    z = np.asarray(z)
+    mask = None if mask is None else np.asarray(mask, bool)
+    rows, cols = np.mgrid[0:z.shape[0]:step, 0:z.shape[1]:step]
+    depth = z[::step, ::step].astype(float)
+    keep = np.isfinite(depth) & (depth > 0)
+    if mask is not None:
+        keep &= mask[::step, ::step]
+    rows, cols, depth = rows[keep], cols[keep], depth[keep]
+    local = np.stack([(cols - K[0, 2]) * depth / K[0, 0], -(rows - K[1, 2]) * depth / K[1, 1], -depth], axis=1)   # OpenGL camera
+    T = np.asarray(T, float)
+    points = local @ T[:3, :3].T + T[:3, 3]
+    return (points, rows, cols) if return_pixels else points
+def scaled(K, s):
+    """Intrinsics of the same camera at another image size, s = new size / old size (one number, or (sx, sy)):
+    f' = f s and c' = (c + 0.5) s - 0.5, pixel centres at whole numbers in both.
+    The one rule for the depth K of every frame; the app's note multiplies c by s, 0.43 depth px
+    (about 3 mm at 1.5 m) away from this."""
+    sx, sy = (float(s), float(s)) if np.ndim(s) == 0 else (float(s[0]), float(s[1]))
+    K = np.asarray(K, float)
+    out = K.copy()
+    out[0] *= sx
+    out[1] *= sy
+    out[0, 2] = (K[0, 2] + 0.5) * sx - 0.5
+    out[1, 2] = (K[1, 2] + 0.5) * sy - 0.5
+    return out
+def _up_in_camera(T):
+    """World up in OpenCV camera axes."""
+    return to_opencv(T)[..., :3, :3].swapaxes(-1, -2) @ UP
+def upright_turns(T):
+    """Clockwise quarter turns t (0..3) so that turn_image(img, t) shows world-up at the top: t = rint(-deg(atan2(up_x,
+    -up_y))/90) mod 4 with up = world up in OpenCV camera axes, a per-frame version of mesh_pipeline.upright_turns
+    (which takes the mean over a capture). An int for one 4 x 4, an int array for a stack."""
+    up = _up_in_camera(T)
+    turns = np.rint(-np.degrees(np.arctan2(up[..., 0], -up[..., 1])) / 90).astype(int) % 4
+    return int(turns) if np.ndim(turns) == 0 else turns
+def roll_deg(T, turns):
+    """Roll left after the image is turned `turns` quarters clockwise, in degrees (-180, 180]: the angle of world up in
+    the turned image from the image's up direction, positive towards the image's right. Within +-45 degrees after
+    upright_turns(T); its size is the residual roll."""
+    up = _up_in_camera(T)
+    for _ in range(int(turns) % 4):
+        up = TURN @ up                                        # the turned camera's rotation is R TURN^T
+    return float(np.degrees(np.arctan2(up[0], -up[1])))
+def rotation_angle_deg(R):
+    """Angle of a rotation matrix, degrees 0..180."""
+    return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
+def view_yaw_deg(position, centre):
+    """Yaw of a camera position about an item centre, degrees: atan2(a_x - c_x, a_z - c_z), the app's viewYaw
+    (FurnitureShots.swift:306). 0 is a camera on the +z side of the centre."""
+    d = np.asarray(position, float) - np.asarray(centre, float)
+    return np.degrees(np.arctan2(d[..., 0], d[..., 2]))
 def min_area_rect(xz, trim=(1, 99), step_deg=0.5):
     """    depthbox_test.py / depthbox_vote.py, which measured the chair to a few cm): yaw in [0, pi/2), axes
     a1 = (cos yaw, sin yaw) and a2 = (-sin yaw, cos yaw); sides = the extents between the trim percentiles along a1 and
@@ -108,6 +183,32 @@ def min_area_rect(xz, trim=(1, 99), step_deg=0.5):
     middle1, middle2 = (lo1[0] + hi1[0]) / 2, (lo2[0] + hi2[0]) / 2
     centre = middle1 * np.array([np.cos(yaw), np.sin(yaw)]) + middle2 * np.array([-np.sin(yaw), np.cos(yaw)])
     return yaw, sides, centre
+def ray_point_irls(origins, directions, iters=10, min_ahead=0.3):
+    """The point nearest all rays, robustly: X = (sum w A)^-1 sum w A a with A = I - g g^T, residual
+    r = |A (X - a)|, distance along the ray d = g . (X - a); weights 1 / (1 + (r/c)^2) with c = max(0.1, 1.4826 median r),
+    and 0 where d < min_ahead (a camera looking away, or standing past the point). `iters` rounds from equal weights.
+    Works in 3-D (camera centres and optical axes) and in 2-D (their x-z parts: the footprint variant).
+    Returns (X, weights, residuals) of the last round; weights all 0 means every ray points away."""
+    a = np.atleast_2d(np.asarray(origins, float))
+    g = np.atleast_2d(np.asarray(directions, float))
+    g = g / np.linalg.norm(g, axis=1, keepdims=True)
+    projector = np.eye(a.shape[1]) - g[:, :, None] * g[:, None, :]
+    pulled = projector @ a[:, :, None]
+    weights = np.ones(len(a))
+    X = a.mean(0)
+    residuals = np.linalg.norm((projector @ (X - a)[:, :, None])[:, :, 0], axis=1)
+    for _ in range(iters):
+        if weights.sum() <= 0:
+            break
+        matrix = (weights[:, None, None] * projector).sum(0)
+        X = np.linalg.lstsq(matrix, (weights[:, None, None] * pulled).sum(0)[:, 0], rcond=None)[0]
+        offset = X - a
+        residuals = np.linalg.norm((projector @ offset[:, :, None])[:, :, 0], axis=1)
+        ahead = (g * offset).sum(1)
+        c = max(0.1, 1.4826 * float(np.median(residuals)))
+        weights = 1.0 / (1.0 + (residuals / c) ** 2)
+        weights[ahead < min_ahead] = 0.0
+    return X, weights, residuals
 @dataclass(eq=False)
 class Box:
     """A gravity-aligned box in the ARKit world: footprint centre (x, z), yaw of its first horizontal axis
@@ -271,6 +372,39 @@ class Floor:
     source: str                        # e.g. 'lidar', 'lidar_refined', 'estimated' (floor.py documents its values)
     tilt_deg: float | None = None      # tilt of the fitted floor plane's normal from +y
     warnings: list[str] = field(default_factory=list)
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        return _record_json(self)
+@dataclass(eq=False)
+class Located:
+    """S3 (locate.py): where the cameras' optical axes meet (X) and the LiDAR gaze point (X_g)."""
+    X: np.ndarray                      # (3,) IRLS point nearest all optical axes
+    X_g: np.ndarray                    # (3,) mean-shift mode of the gaze points (X without depth)
+    inliers: list[int]                 # frameIds of the inlier rays
+    yaw_span_deg: float
+    baseline_m: float
+    weak: bool = False                 # LOCATION_WEAK: the cameras did not circle the item
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        return _record_json(self)
+@dataclass(eq=False)
+class View:
+    """S6 (views.py): one chosen view and its ratings."""
+    frame_id: int
+    turns: int
+    score: float
+    inside: float                      # share of B1's 9x9x9 grid in the image and in front
+    fill: float
+    lidar: float                       # share of the mask with depth
+    covered: float
+    pixels: int                        # mask pixels at full size
+    yaw_deg: float
+    distance_m: float
+    elevation_deg: float
+    sharpness: float
+    touches_border: bool = False
     detail: dict = field(default_factory=dict)
 
     def to_json(self):
