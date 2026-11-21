@@ -94,6 +94,27 @@ def camera_axis(T):
     """Unit optical axis (viewing direction) in the world: -z of the OpenGL camera."""
     axis = -np.asarray(T, float)[..., :3, 2]
     return axis / np.linalg.norm(axis, axis=-1, keepdims=True)
+def project(points, T, K):
+    """World points into one image: pixel positions uv (N x 2) and depth z (N,) along the optical axis, > 0 in front.
+
+    u = fx x/(-z_gl) + cx and v = cy - fy y/(-z_gl), with (x, y, z_gl) the point in the OpenGL camera. uv is NaN for
+    points at or behind the camera plane (z <= 1e-9), so an unchecked point behind the camera never lands in the
+    image by the mirror image of its projection; callers still test z against their own near limit."""
+    T = np.asarray(T, float)
+    points = np.atleast_2d(np.asarray(points, float))
+    local = (points - T[:3, 3]) @ T[:3, :3]                   # rows: R^T (X - a)
+    z = -local[:, 2]
+    safe = np.where(z > 1e-9, z, np.nan)
+    u = K[0, 0] * local[:, 0] / safe + K[0, 2]
+    v = K[1, 2] - K[1, 1] * local[:, 1] / safe
+    return np.stack([u, v], axis=1), z
+def in_image(uv, z, width, height, margin=0.0, near=0.1):
+    """bool (N,): in front of the camera by more than `near` metres and inside the image, `margin` being a share of the
+    image size kept free at each border. The image spans -0.5 .. width - 0.5 (pixel centres at whole numbers)."""
+    uv = np.asarray(uv, float)
+    with np.errstate(invalid='ignore'):
+        return ((np.asarray(z) > near) & (uv[:, 0] >= margin * width - 0.5) & (uv[:, 0] < (1 - margin) * width - 0.5)
+                & (uv[:, 1] >= margin * height - 0.5) & (uv[:, 1] < (1 - margin) * height - 0.5))
 def back_project(z, K, T, mask=None, step=1, return_pixels=False):
     """World points of a depth map: z in metres along the optical axis (0 or non-finite = no depth), K of that map's
     resolution, pixel (col j, row i) centred at (j, i). Every `step`-th row and column; `mask` (same shape) limits the
@@ -141,6 +162,12 @@ def roll_deg(T, turns):
     for _ in range(int(turns) % 4):
         up = TURN @ up                                        # the turned camera's rotation is R TURN^T
     return float(np.degrees(np.arctan2(up[0], -up[1])))
+def turn_image(img, t):
+    """An image turned t quarters clockwise (np.rot90(img, -t)), as a contiguous array."""
+    return np.ascontiguousarray(np.rot90(img, -t))
+def unturn_image(img, t):
+    """Undo turn_image(img, t)."""
+    return np.ascontiguousarray(np.rot90(img, t))
 def rotation_angle_deg(R):
     """Angle of a rotation matrix, degrees 0..180."""
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
@@ -360,6 +387,15 @@ def plain(value):
     if is_dataclass(value):
         return {item.name: plain(getattr(value, item.name)) for item in fields(value)}
     return str(value)
+def _extent(points):
+    """Size summary of an (N, 3) array: its count and its axis-aligned bounds."""
+    if points is None:
+        return None
+    points = np.asarray(points, float).reshape(-1, 3)
+    if not len(points):
+        return dict(count=0)
+    return dict(count=int(len(points)), min=plain(points.min(0)), max=plain(points.max(0)),
+                extent=plain(points.max(0) - points.min(0)))
 def _record_json(record, leave_out=(), **extra):
     """The fields of a record as plain JSON, without `leave_out`, with `extra` added."""
     out = {item.name: plain(getattr(record, item.name)) for item in fields(record) if item.name not in leave_out}
@@ -389,6 +425,23 @@ class Located:
 
     def to_json(self):
         return _record_json(self)
+@dataclass(eq=False)
+class Segmented:
+    """S5 (segment.py): the item's masks, the voted LiDAR cloud O and the box B1."""
+    masks: dict[int, np.ndarray]       # accepted item mask per frameId, bool, sensor orientation, HALF image size
+    clutter: dict[int, np.ndarray]     # clutter union per frameId (same size), dilated
+    covered: dict[int, float]          # share of the item mask cut by clutter
+    cloud: np.ndarray                  # O: voted object points (N <= 20000, world), y > floor + 0.02
+    box: Box                           # B1
+    closed: dict[str, bool]            # 'a1-', 'a1+', 'a2-', 'a2+', 'top' -> free space seen just past that face
+    stats: dict = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        shape = next((list(np.shape(mask)) for mask in self.masks.values()), None)
+        return _record_json(self, leave_out=('masks', 'clutter', 'cloud'), mask_frames=sorted(self.masks),
+                            mask_shape=shape, clutter_frames=sorted(self.clutter), cloud=_extent(self.cloud))
 @dataclass(eq=False)
 class View:
     """S6 (views.py): one chosen view and its ratings."""
