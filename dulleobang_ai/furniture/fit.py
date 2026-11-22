@@ -15,7 +15,7 @@ from scipy.spatial import ConvexHull, QhullError, cKDTree
 import numpy as np
 
 from . import capture as capture_io, core as geometry, masks as masks_sam3
-from .core import MOVED_MESSAGE, NO_DEPTH_MESSAGE, RECONSTRUCTION_FAILED, SCALE_UNRELIABLE, SEGMENTATION_FAILED, FurnitureError, Segmented, plain
+from .core import MOVED_MESSAGE, NO_DEPTH_MESSAGE, RECONSTRUCTION_FAILED, SCALE_UNRELIABLE, SEGMENTATION_FAILED, FurnitureError, Segmented, plain, Fit, ForkResult
 
 
 NEAR_SHARE = 0.04          # nearest candidate within 4 % of the image width (depthbox_test.py used 40 px at 1024)
@@ -1058,6 +1058,669 @@ def _write(out, seg):
     part = out / 'segment.json.part'
     part.write_text(json.dumps(plain(seg.to_json()), indent=1), encoding='utf-8')
     os.replace(part, out / 'segment.json')
+
+
+SCENE = 'obj00'                    # the one object fork_io.py writes
+POSE_FILES = (('optimized', 'result_merged_scene_optimized.glb'),   # sam3d_world.POSES: after the fork's fit to the points
+              ('model', 'result_merged_scene.glb'))                 # what SAM 3D predicted from view 0
+MODEL_FACES = 80000                # the room's budget for a generated piece
+POSE_RMS = 1e-3                    # the vertex order is the same, so a true pose fits under 1e-3 s
+NEAR, SEEN_THROUGH, MARGIN = 0.2, 2.0, 0.03
+BOX_WEIGHT = 0.5
+IN_FRONT = 0.05                    # Measured.judge: a sample counts in a frame 5 cm or more in front of its camera
+SEEN_CONFIDENCE = 2                # V6: the seen-through term reads confidence-2 depth only
+POINTS, SAMPLES, DEPTH_FRAMES = 10000, 3000, 24    # at most 10 000 points of O, 3000 samples, 24 frames
+LEVELS = dict(rank=(2000, 600, 8), search=(2500, 1000, 12), full=(POINTS, SAMPLES, DEPTH_FRAMES))
+YAW_STARTS = 16                    # k * 22.5 degrees
+SCALE_RANGE = (0.05, 10.0)         # metres per canonical unit (the canonical's longest side is 1)
+STARTS_KEPT = 6
+POWELL = dict(xtol=1e-3, ftol=1e-5, maxfev=800)
+REACH = 0.5                        # t_x, t_z stay within max(REACH, half B1's diagonal) of B1's centre
+LIFT_REACH = 0.5                   # t_y of an item that does not stand stays within this of its start
+STANDING = 0.15                    # fit_upright: an item stands when its LiDAR starts under 15 cm above the floor ...
+FORK_BOTTOM = 0.05                 # ... or the fork's mesh bottom is within 5 cm of the floor
+AS_PREDICTED = 0.01                # the predicted way up must fit this much better
+TILT_DEG = 5.0                     # the fork's pose tilted more than this: TILT_CORRECTED
+FORK_GAP, FORK_GAP_SHARE = 0.03, 0.05   # the fork's floor gap over max(3 cm, 5 % of H), for the report
+FLOATER_AREA = 0.01                # a component under 1 % of the area ...
+FLOATER_DISTANCE = 0.05            # ... whose surface stays farther than 5 cm from every point of O ...
+FLOATER_TOUCH = 0.01               # ... and from the rest of the mesh farther than 1 cm (a part on it is the item's)
+AXIS_TURN = math.radians(10.0)
+AXIS_SCALE = 0.15                  # each axis within +-15 % of the uniform scale
+AXIS_SHIFT = 0.10
+AXIS_GAIN = 0.005                  # kept if the cost drops 5 mm, or a size violation goes away ...
+AXIS_MEDIAN = 0.005                # ... and the LiDAR median rises by at most 5 mm (HISTORY.md:224 allowed 1 cm)
+PROPORTIONS = 0.05                 # a per-axis factor more than 5 % from the uniform scale: PROPORTIONS_ADJUSTED
+WORST_SCORE, SMALLEST, LARGEST, THIN_EXTRA, THIN_SIDE = 0.06, 0.7, 1.45, 0.15, 0.3
+CLOSE_MEDIAN, CLOSE_SHARE, CLOSE_FLOOR = 0.01, 0.85, 0.05
+WITHIN = 0.03                      # 'within 3 cm' of lidar_within_3cm
+TAU, TAU_SHARE = 0.02, 0.03
+HIGH, HIGH_SHARE = 0.03, 0.04
+TYPED_RANGE = (0.02, 20.0)         # a typed side outside this is ignored (Sam3dPolicy.java:21-25)
+AXES = ('a1', 'height', 'a2')      # B1's axes in the order of Box.dims and Box.to_local
+STOOD = {(1, 1): np.eye(3),
+         (1, -1): np.diag([-1.0, -1.0, 1.0]),
+         (0, 1): np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]]),     # +x up: a quarter turn about z
+         (0, -1): np.array([[0.0, 1, 0], [-1, 0, 0], [0, 0, 1]]),
+         (2, 1): np.array([[1.0, 0, 0], [0, 0, 1], [0, -1, 0]]),     # +z up: a quarter turn about x
+         (2, -1): np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])}
+def _compact(vertices, faces, colours):
+    """Faces that use a vertex twice go, then the vertices no face uses; returns the arrays and the kept vertex
+    indices (for the posed copies)."""
+    faces = np.asarray(faces, np.int64).reshape(-1, 3)
+    faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
+    used = np.zeros(len(vertices), bool)
+    used[faces.ravel()] = True
+    index = np.flatnonzero(used)
+    remap = np.full(len(vertices), -1, np.int64)
+    remap[index] = np.arange(len(index))
+    return (np.asarray(vertices, float)[index], remap[faces], None if colours is None else np.asarray(colours)[index], index)
+def fork_poses(fork: ForkResult) -> dict:
+    """The fork's poses of the canonical mesh: per posed copy the similarity world = s R v + t of
+    geometry.similarity, its RMS residual, and whether it is used (residual under POSE_RMS s). prepare_canonical()
+    keeps them in detail['poses'], read before the mesh is decimated."""
+    if 'poses' in fork.detail:
+        return {name: dict(pose, **{key: np.asarray(pose[key], float) for key in ('rotation', 'translation') if key in pose})
+                for name, pose in fork.detail['poses'].items()}
+    poses = {}
+    for name, world in fork.posed.items():
+        world = np.asarray(world, float)
+        ok = np.isfinite(world).all(1) & np.isfinite(fork.vertices).all(1)
+        if ok.sum() < 4:
+            poses[name] = dict(used=False, why='fewer than 4 finite vertices')
+            continue
+        s, R, t = geometry.similarity(fork.vertices[ok], world[ok])
+        rms = float(np.sqrt(((s * fork.vertices[ok] @ R.T + t - world[ok]) ** 2).sum(1).mean()))
+        used = bool(np.isfinite(s) and s > 0 and rms <= POSE_RMS * s)
+        poses[name] = dict(scale=float(s), rotation=R, translation=t, rms_m=rms, used=used,
+                           **({} if used else dict(why=f'RMS {rms:.4g} m over {POSE_RMS} x scale {s:.4g}')))
+    return poses
+def typed_size(measured):
+    """measuredDimensions as (width, height, depth) in metres, or None; and 'TYPED_SIZE_IGNORED' when one was given but
+    text of either, or None / '' / 'null' for none."""
+    if measured is None:
+        return None, None
+    if isinstance(measured, str):
+        text = measured.strip()
+        if text in ('', 'null', 'None'):
+            return None, None
+        try:
+            measured = json.loads(text)
+        except ValueError:
+            return None, 'TYPED_SIZE_IGNORED'
+        if measured is None:
+            return None, None
+    try:
+        values = [measured[key] for key in ('width', 'height', 'depth')] if isinstance(measured, dict) else list(measured)
+        size = np.array(values, float)
+    except (KeyError, TypeError, ValueError):
+        return None, 'TYPED_SIZE_IGNORED'
+    if size.shape != (3,) or not np.isfinite(size).all() or (size < TYPED_RANGE[0]).any() or (size > TYPED_RANGE[1]).any():
+        return None, 'TYPED_SIZE_IGNORED'
+    return size, None
+def up_axis(rotation):
+    """stand_up() with y up: the canonical axis (index, sign) that `rotation` (canonical to
+    world) points most nearly up or down, i.e. the largest entry in size of its second row."""
+    row = np.asarray(rotation, float)[1]
+    axis = int(np.abs(row).argmax())
+    return axis, (1 if row[axis] >= 0 else -1)
+def axis_name(axis):
+    return f"canonical {'+' if axis[1] > 0 else '-'}{'xyz'[axis[0]]}"
+def limits(side):
+    """The extent, as a share of a measured side, that still counts as the item's size. A side
+    under 30 cm says little as a ratio: no lower limit, and up to 15 cm more."""
+    if side < THIN_SIDE:
+        return 0.0, max(LARGEST, 1 + THIN_EXTRA / side)
+    return SMALLEST, LARGEST
+def bounds(L, closed):
+    """the bounds on the extents along B1's axes: lo = L - tau everywhere (the item is at least what
+    LiDAR saw), hi = L + max(3 cm, 4 % L) on a closed axis and none on an open one."""
+    L = np.asarray(L, float)
+    lo = L - np.maximum(TAU, TAU_SHARE * L)
+    hi = np.where(closed, L + np.maximum(HIGH, HIGH_SHARE * L), np.inf)
+    return lo, hi
+def floor_y(floor):
+    """The floor height of a Floor record (or a number)."""
+    return float(getattr(floor, 'y', floor))
+def _surface_samples(vertices, faces, count, seed=0):
+    """`count` points spread over a mesh's surface by area (seed `seed`)."""
+    corners = vertices[faces]
+    area = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    rng = np.random.default_rng(seed)
+    if not np.isfinite(area).all() or area.sum() <= 0:
+        return vertices[rng.choice(len(vertices), count)]
+    pick = rng.choice(len(faces), count, p=area / area.sum())
+    a, b = rng.random(count), rng.random(count)
+    swap = a + b > 1
+    a[swap], b[swap] = 1 - a[swap], 1 - b[swap]
+    triangle = corners[pick]
+    return triangle[:, 0] + a[:, None] * (triangle[:, 1] - triangle[:, 0]) + b[:, None] * (triangle[:, 2] - triangle[:, 0])
+def _scene(vertices, faces):
+    import open3d as o3d
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(np.ascontiguousarray(vertices, np.float32)), o3d.core.Tensor(np.ascontiguousarray(faces, np.uint32)))
+    return scene
+def _tensor(points):
+    import open3d as o3d
+    return o3d.core.Tensor(np.ascontiguousarray(points, np.float32))
+class Model:
+    """The stood-up canonical mesh as the cost reads it: an open3d ray-casting scene, SAMPLES area-weighted surface
+    samples (seed 0) for the seen-through term, the vertices of its convex hull (a linear map's extents and lowest
+    point are its hull's), and the middle of its footprint."""
+
+    def __init__(self, U, faces, colours=None):
+        from scipy.spatial import ConvexHull
+        self.U, self.faces, self.colours = np.asarray(U, float), np.asarray(faces, np.int64), colours
+        self.scene = _scene(self.U, self.faces)
+        self.samples = _surface_samples(self.U, self.faces, SAMPLES, seed=0)
+        try:
+            self.hull = self.U[ConvexHull(self.U).vertices]
+        except Exception:                                # noqa: BLE001 - a flat or degenerate mesh: every vertex
+            self.hull = self.U
+        self.low = float(self.U[:, 1].min())
+        self.middle = (self.U.min(0) + self.U.max(0)) / 2
+        self.size = np.ptp(self.U, axis=0)
+class Scorer:
+    """What the capture measured of the item, as the cost reads it: O, at most
+    POINTS points in random order (seed 0) so that its first n are a random subset; the confident depth of up to
+    DEPTH_FRAMES frames that see B1, spread by yaw; B1 with the closed state of its axes; the floor."""
+
+    def __init__(self, seg, capture, frames, floor):
+        self.floor = floor_y(floor)
+        cloud = np.asarray(seg.cloud, float).reshape(-1, 3)
+        cloud = cloud[np.isfinite(cloud).all(1)]
+        if len(cloud) < 30:
+            raise FurnitureError(RECONSTRUCTION_FAILED, f'S11 has {len(cloud)} LiDAR points of the item to fit to', stage='S11')
+        self.cloud = cloud[np.random.default_rng(0).permutation(len(cloud))[:POINTS]]
+        self.box = seg.box
+        self.L = np.asarray(seg.box.dims, float)                      # along (a1, height, a2)
+        self.closed = closed_axes(seg.closed)
+        self.views, self.view_frames = self._depth_views(capture, frames)
+
+    def _depth_views(self, capture, frames):
+        """Up to DEPTH_FRAMES frames with depth that see B1's centre, one per yaw bin round the item (the least blurred
+        first, frames without a jump flag before those with), stacked for the seen-through term: OpenGL rotation and
+        centre, depth K, and the depth with 0 where its confidence is under SEEN_CONFIDENCE or on a depth edge."""
+        if capture is None or not frames:
+            return None, []
+        centre = self.box.centre
+        seeing = []
+        for frame in frames:
+            if frame.depth is None:
+                continue
+            uv, z = geometry.project(centre[None], frame.T, frame.K)
+            if geometry.in_image(uv, z, frame.width, frame.height, near=0.3)[0]:
+                seeing.append(frame)
+        if not seeing:
+            return None, []
+        yaw = np.array([geometry.view_yaw_deg(frame.centre, centre) for frame in seeing])
+        bins = (np.floor((yaw + 180.0) / (360.0 / DEPTH_FRAMES)).astype(int)) % DEPTH_FRAMES
+        queues = {}
+        def preference(n):
+            return bool(seeing[n].jump), seeing[n].blur_px if seeing[n].blur_px is not None else 0.0, n
+
+        for number in sorted(range(len(seeing)), key=preference):
+            queues.setdefault(int(bins[number]), []).append(seeing[number])
+        chosen = []
+        while len(chosen) < DEPTH_FRAMES and any(queues.values()):
+            for key in sorted(queues):
+                if queues[key] and len(chosen) < DEPTH_FRAMES:
+                    chosen.append(queues[key].pop(0))
+        # the first frames of the stack are spread round the item too, for the cheaper passes that read only those
+        chosen.sort(key=lambda frame: geometry.view_yaw_deg(frame.centre, centre))
+        spread = [chosen[i] for i in _spread_order(len(chosen))]
+        rotations, centres, intrinsics, depths, used = [], [], [], [], []
+        for frame in spread:
+            cleaned = capture_io.clean_depth(capture, frame, min_conf=SEEN_CONFIDENCE, drop_edges=True)
+            if cleaned is None:
+                continue
+            z, _ = cleaned
+            if depths and z.shape != depths[0].shape:
+                continue
+            rotations.append(frame.T[:3, :3])
+            centres.append(frame.T[:3, 3])
+            intrinsics.append(capture_io.depth_K(capture, frame))
+            depths.append(np.asarray(z, np.float32))
+            used.append(frame.frame_id)
+        if not depths:
+            return None, []
+        R, a, K, z = np.array(rotations), np.array(centres), np.array(intrinsics), np.array(depths)
+        # one matrix product takes world points into every camera: rows R_f^T (X - a_f) = X R_f - a_f R_f
+        return dict(rotations=np.concatenate(list(R), axis=1), offsets=np.einsum('fj,fjk->fk', a, R), fx=K[:, 0, 0], fy=K[:, 1, 1],
+                    cx=K[:, 0, 2], cy=K[:, 1, 2], depth=z.reshape(-1), shape=z.shape[1:], count=len(z)), used
+
+    # ---- the three terms
+    def distances(self, model, A, t, count=None, inverse=None):
+        """Distances (n,) from the first `count` points of O to the surface X = A u + t of `model`: the closest point
+        on the canonical surface to A^-1 (o - t), measured in the world (exact when A is a scaled rotation)."""
+        points = self.cloud if count is None else self.cloud[:count]
+        local = (points - t) @ (np.linalg.inv(A) if inverse is None else inverse).T
+        closest = model.scene.compute_closest_points(_tensor(local))['points'].numpy().astype(float)
+        return np.linalg.norm((closest - local) @ A.T, axis=1)
+
+    def seen_through(self, world, frames=None):
+        """Measured.judge's seen-through depth of world surface samples: over the (sample, frame) pairs where a frame's
+        confident LiDAR has a value at the sample's pixel, the mean of clip(LiDAR - z - MARGIN, 0, NEAR)."""
+        views = self.views
+        if views is None:
+            return 0.0
+        count = views['count'] if frames is None else min(frames, views['count'])
+        height, width = views['shape']
+        local = (world @ views['rotations'][:, :3 * count]).reshape(len(world), count, 3) - views['offsets'][:count]
+        z = -local[..., 2]
+        front = z > IN_FRONT
+        safe = np.where(front, z, 1.0)
+        u = np.rint(views['fx'][:count] * local[..., 0] / safe + views['cx'][:count]).astype(np.int64)
+        v = np.rint(views['cy'][:count] - views['fy'][:count] * local[..., 1] / safe).astype(np.int64)
+        inside = front & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+        index = (np.arange(count) * (height * width))[None, :] + v * width + u
+        measured = views['depth'][index[inside]]
+        valid = measured > 0
+        if not valid.any():
+            return 0.0
+        behind = measured[valid] - z[inside][valid]
+        return float(np.clip(behind - MARGIN, 0.0, NEAR).sum() / valid.sum())
+
+    def item_box(self, yaw):
+        """B1's sides, closed state and bounds on the item's axes (X, height, Z) for an item turned `yaw`."""
+        mapped = box_on_item_axes(self.box, self.closed, yaw)
+        lo, hi = bounds(mapped['L'], mapped['closed'])
+        return dict(mapped, lo=lo, hi=hi, tau=np.maximum(TAU, TAU_SHARE * mapped['L']))
+
+    def box_term(self, D, item):
+        """B, summed over the item's axes (metres; D and `item` from item_box() on those axes): max(0, |D - L| - tau)
+        on a closed axis, max(0, L - tau - D) on an open one. B1's sides are an estimate too, the 1-99 % extents of
+        noisy LiDAR points, moved out to thin parts only where air lies past them (segment._measured_box): on the
+        synthetic chair at 256 x 192 with 0.5 % depth noise 0.7-1.2 cm over the true sides, at 64 x 48, where the side
+        faces are mostly depth edges, 1.2 cm under. Within tau of L the LiDAR surface decides the size, so that the
+        per-axis step follows a wrong proportion, not B1's spread."""
+        L, closed, tau = item['L'], item['closed'], item['tau']
+        return float(np.where(closed, np.maximum(0.0, np.abs(D - L) - tau), np.maximum(0.0, L - tau - D)).sum())
+
+    def cost(self, model, A, t, level='full', inverse=None):
+        """E at one pose X = A u + t: (cost, parts) on the points, samples and frames of `level` (LEVELS)."""
+        count, samples, frames = LEVELS[level]
+        distance = self.distances(model, A, t, count, inverse)
+        through = self.seen_through(model.samples[:samples] @ A.T + t, frames)
+        yaw = _yaw_of(A)
+        D = item_extents(model.hull @ A.T, yaw)
+        item = self.item_box(yaw)
+        box = self.box_term(D, item)
+        on = float(np.minimum(distance, NEAR).mean())
+        cost = on + SEEN_THROUGH * through + BOX_WEIGHT * box
+        return cost, dict(distance=distance, through=through, box=box, D=D, item=item)
+
+    def describe(self, world_vertices, faces, world_samples, yaw):
+        """Every number of one final pose, from an exact distance to its posed surface (a ray-casting scene built on
+        the world vertices): the parts, the extents D on the item's axes and B1's sides there."""
+        scene = _scene(world_vertices, faces)
+        distance = scene.compute_distance(_tensor(self.cloud)).numpy().astype(float)
+        through = self.seen_through(world_samples)
+        D = item_extents(world_vertices, yaw)
+        item = self.item_box(yaw)
+        box = self.box_term(D, item)
+        cost = float(np.minimum(distance, NEAR).mean()) + SEEN_THROUGH * through + BOX_WEIGHT * box
+        parts = dict(lidar_median_m=round(float(np.median(distance)), 4), lidar_within_3cm=round(float((distance < WITHIN).mean()), 4),
+                     seen_through_m=round(through, 4), box_term_m=round(box, 4), cost_m=round(cost, 4),
+                     floor_gap_m=round(float(world_vertices[:, 1].min()) - self.floor, 4))
+        return parts, D, cost, item
+def closed_axes(closed):
+    """S5's closed faces as the closed state of B1's axes (a1, height, a2): a side axis is closed when free space was
+    seen past both its faces, the height when it was seen above the top."""
+    closed = closed or {}
+    return np.array([bool(closed.get('a1-')) and bool(closed.get('a1+')), bool(closed.get('top')),
+                     bool(closed.get('a2-')) and bool(closed.get('a2+'))])
+def box_on_item_axes(box, closed, yaw):
+    """B1's sides and closed states on the axes of an item turned `yaw` (X_world = R_y(yaw) p + t): its X axis lies
+    along a1 or a2, whichever is nearer in direction (the direction of R_y(yaw) x in the x-z plane is -yaw, a1's is
+    B1's yaw). Returns L and closed as (X, height, Z), which B1 axis X took, and how far the item's axes turn from
+    B1's, folded into 0-45 degrees."""
+    closed = np.asarray(closed, bool)
+    turn = math.degrees(-yaw - box.yaw) % 180.0
+    along_a1 = turn < 45.0 or turn >= 135.0
+    order = [0, 1, 2] if along_a1 else [2, 1, 0]
+    L = np.asarray(box.dims, float)[order]
+    return dict(L=L, closed=closed[order], x_along='a1' if along_a1 else 'a2', turn_deg=float(min(turn % 90.0, 90.0 - turn % 90.0)))
+def item_extents(points, yaw):
+    """Extents along the item's axes (X, height, Z) of points turned with it (rows already A u, or world points:
+    a translation does not change an extent): the AABB of the item-frame vertices, V7's one extent definition."""
+    return np.ptp(np.asarray(points, float) @ geometry.R_y(yaw), axis=0)
+def _spread_order(count):
+    """Indices 0..count-1 in an order whose every prefix is spread evenly over them (binary subdivision)."""
+    order, seen = [], set()
+    steps = 1
+    while len(order) < count:
+        for k in range(steps):
+            index = int(k * count / steps)
+            if index not in seen:
+                seen.add(index)
+                order.append(index)
+        steps *= 2
+    return order[:count]
+def _uniform_pose(x, model, f, standing):
+    """X = s R_y(psi) u + t for x = (psi, log s, t_x, t_z[, t_y]): (A, t, A^-1)."""
+    psi, s = float(x[0]), float(np.exp(x[1]))
+    rotation = geometry.R_y(psi)
+    t = np.array([x[2], f - s * model.low if standing else x[4], x[3]], float)
+    return s * rotation, t, rotation.T / s
+def _axes_pose(x, model, f, standing):
+    """X = R_y(psi) diag(s) u + t for x = (psi, log s_x, log s_y, log s_z, t_x, t_z[, t_y]): (A, t, A^-1)."""
+    psi, scale = float(x[0]), np.exp(np.asarray(x[1:4], float))
+    rotation = geometry.R_y(psi)
+    t = np.array([x[4], f - scale[1] * model.low if standing else x[6], x[5]], float)
+    return rotation * scale, t, rotation.T / scale[:, None]
+def _minimize(function, x0, bound, **options):
+    from scipy.optimize import minimize
+    lower = np.array([-np.inf if low is None else low for low, _ in bound])
+    upper = np.array([np.inf if high is None else high for _, high in bound])
+    x0 = np.clip(np.asarray(x0, float), lower, upper)
+    return minimize(function, x0, method='Powell', bounds=bound, options=dict(POWELL, **options))
+def _yaw_of(M):
+    """The turn about +y of a canonical-to-world rotation M: psi = atan2(M[0, 2], M[2, 2])."""
+    return float(math.atan2(M[0, 2], M[2, 2]))
+def _wrap(angle):
+    return float((angle + math.pi) % (2 * math.pi) - math.pi)
+def _components(faces, count):
+    """Connected component of every vertex (faces sharing a vertex are connected)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    rows = faces[:, [0, 1, 2]].ravel()
+    cols = faces[:, [1, 2, 0]].ravel()
+    graph = coo_matrix((np.ones(len(rows), np.int8), (rows, cols)), shape=(count, count))
+    return connected_components(graph, directed=False)[1]
+def floaters(model, A, t, cloud):
+    """the mesh components that are not the item at pose X = A u + t: under FLOATER_AREA of
+    the area, with every vertex and face centre farther than FLOATER_DISTANCE from every point of O, and not resting
+    on the rest of the mesh (none of them within FLOATER_TOUCH of its surface). The largest component always stays,
+    and nothing is dropped for being small alone or far alone (a backrest under a jacket is far from O but large; a
+    leg is small but touches the seat): the rule is never 'keep the largest component'. The touch test matters when
+    LiDAR misses a part: a sofa's 10 cm legs are separate boxes in a generated mesh as often as not, and with the
+    depth edge under the sofa's base left out of O (64 x 48 depth: 6 cm) they lie more than 5 cm from O; dropped, the
+    sofa hung 9 cm over the floor (NOT_ON_FLOOR) and its height was stretched to B1's. Returns (bool per face to
+    keep, notes)."""
+    from scipy.spatial import cKDTree
+    U, faces = model.U, model.faces
+    label = _components(faces, len(U))
+    face_label = label[faces[:, 0]]
+    corners = U[faces]
+    area = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    totals = np.bincount(face_label, weights=area, minlength=label.max() + 1)
+    largest = int(totals.argmax())
+    tree = cKDTree(cloud)
+    keep = np.ones(len(faces), bool)
+    notes, kept = [], []
+    for component in np.flatnonzero(totals < FLOATER_AREA * totals.sum()):
+        if component == largest:
+            continue
+        rows = face_label == component
+        if not rows.any():                              # a vertex no face uses (a mesh fit() got without _compact)
+            continue
+        points = np.concatenate([U[np.unique(faces[rows])], corners[rows].mean(1)]) @ A.T + t
+        nearest = float(tree.query(points, k=1)[0].min())
+        if nearest <= FLOATER_DISTANCE:
+            continue
+        rest = faces[~rows]
+        touch = float(_scene(U @ A.T + t, rest).compute_distance(_tensor(points)).numpy().min()) if len(rest) else np.inf
+        note = dict(faces=int(rows.sum()), area_share=round(float(totals[component] / totals.sum()), 5),
+                    distance_m=round(nearest, 3), to_rest_m=round(touch, 4), centre=plain(np.round(points.mean(0), 3)))
+        if touch <= FLOATER_TOUCH:                      # resting on the item: a part LiDAR missed, not a floater
+            kept.append(note)
+            continue
+        keep[rows] = False
+        notes.append(note)
+    return keep, notes, kept
+def _starts(model, scorer, poses, stood, typed, standing):
+    """fit_upright's starts: 16 turns plus each fork pose's own; scales
+    from B1's height, its footprint, each fork pose and a typed height, clipped to SCALE_RANGE; centred on B1's centre
+    and on O's median footprint point. x = (psi, log s, t_x, t_z[, t_y])."""
+    L = scorer.L
+    yaws = [k * 2 * math.pi / YAW_STARTS for k in range(YAW_STARTS)]
+    scales = [L[1] / model.size[1], max(L[0], L[2]) / max(model.size[0], model.size[2])]
+    for pose in poses.values():
+        if pose.get('used'):
+            yaws.append(_yaw_of(pose['rotation'] @ stood.T))
+            scales.append(pose['scale'])
+    if typed is not None:
+        scales.append(typed[1] / model.size[1])
+    scales = sorted({round(float(np.clip(value, *SCALE_RANGE)), 2) for value in scales if np.isfinite(value) and value > 0})
+    centres = [scorer.box.centre_xz, np.median(scorer.cloud[:, [0, 2]], axis=0)]
+    if np.linalg.norm(centres[0] - centres[1]) < 0.01:
+        centres = centres[:1]
+    starts = []
+    for psi in yaws:
+        for s in scales:
+            offset = s * geometry.R_y(psi) @ np.array([model.middle[0], 0.0, model.middle[2]])
+            for centre in centres:
+                x = [psi, math.log(s), centre[0] - offset[0], centre[1] - offset[2]]
+                if not standing:
+                    x.append(scorer.box.floor + L[1] / 2 - s * model.middle[1])
+                starts.append(x)
+    return starts
+def _search(model, scorer, poses, stood, typed, standing, f):
+    """fit_upright for one way up: the starts ranked on the cheap pass, Powell from the STARTS_KEPT best on the search
+    pass (bounds: any turn, log scale within SCALE_RANGE, t_x and t_z within max(REACH, half B1's
+    diagonal) of B1's centre). Returns the best run (x, cost), its bounds and what the search took."""
+    reach = max(REACH, float(np.linalg.norm(scorer.box.sides)) / 2)
+    centre = scorer.box.centre_xz
+    bound = [(None, None), (math.log(SCALE_RANGE[0]), math.log(SCALE_RANGE[1])), (centre[0] - reach, centre[0] + reach),
+             (centre[1] - reach, centre[1] + reach)]
+    starts = _starts(model, scorer, poses, stood, typed, standing)
+    if not standing:
+        bound.append((min(x[4] for x in starts) - LIFT_REACH, max(x[4] for x in starts) + LIFT_REACH))
+    evaluations = [0]
+
+    def cost(x, level):
+        evaluations[0] += 1
+        A, t, inverse = _uniform_pose(x, model, f, standing)
+        return scorer.cost(model, A, t, level=level, inverse=inverse)[0]
+
+    ranked = sorted(starts, key=lambda x: cost(x, 'rank'))
+    results = [_minimize(lambda x: cost(x, 'search'), start, bound) for start in ranked[:STARTS_KEPT]]
+    best = min(results, key=lambda result: result.fun)
+    return dict(x=np.asarray(best.x, float), cost=float(best.fun), bound=bound, starts=len(starts), evaluations=evaluations[0],
+                runs=[dict(cost_m=round(float(result.fun), 4), yaw_deg=round(math.degrees(_wrap(result.x[0])), 2),
+                           scale=round(float(np.exp(result.x[1])), 4), evaluations=int(result.nfev)) for result in results])
+def _refine(model, scorer, x, bound, standing, f):
+    """Powell once more from `x` on the full pass: (x, cost, evaluations)."""
+    def cost(y):
+        A, t, inverse = _uniform_pose(y, model, f, standing)
+        return scorer.cost(model, A, t, level='full', inverse=inverse)[0]
+
+    result = _minimize(cost, x, bound)
+    return np.asarray(result.x, float), float(result.fun), int(result.nfev)
+def _one_way_up(model, scorer, poses, axis, typed, standing, f):
+    """The uniform fit of the canonical mesh stood on `axis` (`model`: that stood mesh): search, floaters dropped at
+    the best pose (a standing item's t_y follows its new lowest point), Powell again from there. Returns its record."""
+    stood = STOOD[axis]
+    first = _search(model, scorer, poses, stood, typed, standing, f)
+    A, t, _ = _uniform_pose(first['x'], model, f, standing)
+    keep, dropped, attached = floaters(model, A, t, scorer.cloud)
+    if dropped:
+        U, faces, colours, _ = _compact(model.U, model.faces[keep], model.colours)
+        model = Model(U, faces, colours)
+    x, cost, count = _refine(model, scorer, first['x'], first['bound'], standing, f)
+    return dict(axis=axis, stood=stood, model=model, x=x, cost=cost, first=first, floaters=dropped, attached=attached,
+                refine_evaluations=count, bound=first['bound'])
+def _guide(base, scorer, poses):
+    """The fork pose that fits O best as it stands: it says which way is
+    up. `base` is the canonical mesh as it is (not stood up). Returns (name, cost) or None."""
+    best = None
+    for name, pose in poses.items():
+        if pose.get('used'):
+            A = pose['scale'] * pose['rotation']
+            cost = scorer.cost(base, A, pose['translation'], level='search', inverse=pose['rotation'].T / pose['scale'])[0]
+            if best is None or cost < best[1]:
+                best = (name, cost)
+    return best
+def fit(fork: ForkResult, seg, capture, frames, floor, measured=None, category=None, views=None) -> Fit:
+    """S11: the canonical mesh (prepare_canonical's) fitted to S5's cloud O, box B1 and the depth of
+    `frames`, on the floor `floor` (a Floor or its y). `measured`: the typed size (typed_size()), a scale start
+    only; `category`: noted (V12 keeps the canonical +Y up for every category); `views` (S6's): view 0's camera is
+    noted for calibrate.py's front turn. Never raises for a poor fit: accepted False and the reason."""
+    started = time.perf_counter()
+    f = floor_y(floor)
+    scorer = Scorer(seg, capture, frames, floor)
+    typed, _ = typed_size(measured)
+    poses = fork_poses(fork)
+    warnings, detail = [], dict(category=category, depth_frames=scorer.view_frames, points=int(len(scorer.cloud)),
+                                B1=seg.box.to_json(), closed=dict(zip(AXES, scorer.closed.tolist())))
+
+    # the fork's own poses: their turn, tilt and floor gap, and which fits O best as it stands
+    base = Model(fork.vertices, fork.faces, fork.colours)
+    guide = _guide(base, scorer, poses)
+    fork_rows = {}
+    for name, pose in poses.items():
+        row = dict(used=pose.get('used', False), **{key: pose[key] for key in ('scale', 'rms_m', 'why') if key in pose})
+        if pose.get('used') and name in fork.posed:
+            world = np.asarray(fork.posed[name])
+            bottom, height = float(world[:, 1].min()), float(np.ptp(world[:, 1]))
+            row.update(yaw_deg=round(math.degrees(_yaw_of(pose['rotation'])), 2), floor_gap_m=round(bottom - f, 4),
+                       floor_gap=bool(abs(bottom - f) > max(FORK_GAP, FORK_GAP_SHARE * height)),
+                       predicted_up=axis_name(up_axis(pose['rotation'])))
+        fork_rows[name] = row
+    detail['fork_poses'] = fork_rows
+    detail['guide'] = guide[0] if guide else None
+
+    # standing (fit_upright): O starts within STANDING of the floor, or the fork put its bottom on it; and
+    # an item fitted free in height whose bottom lands within FORK_BOTTOM of the floor:
+    # LiDAR often misses thin legs, so a chair's or table's points start at its seat or top
+    low = float(np.percentile(scorer.cloud[:, 1], 1)) - f
+    fork_bottoms = [float(np.asarray(world)[:, 1].min()) - f for name, world in fork.posed.items() if poses.get(name, {}).get('used')]
+    standing = bool(low < STANDING or any(abs(gap) <= FORK_BOTTOM for gap in fork_bottoms))
+    detail['standing'] = dict(cloud_low_m=round(low, 4), fork_bottoms_m=[round(gap, 4) for gap in fork_bottoms],
+                              decided_by=('cloud' if low < STANDING else 'fork') if standing else None)
+
+    # up (V12): canonical +Y, unless the guide pose points another canonical axis up and that fits AS_PREDICTED better
+    own = (1, 1)
+    predicted = up_axis(poses[guide[0]]['rotation']) if guide else own
+    tried = {own: _one_way_up(base, scorer, poses, own, typed, standing, f)}
+    if predicted != own:
+        stood = Model(fork.vertices @ STOOD[predicted].T, fork.faces, fork.colours)
+        tried[predicted] = _one_way_up(stood, scorer, poses, predicted, typed, standing, f)
+    chosen = tried[own]
+    if predicted != own and tried[predicted]['cost'] < tried[own]['cost'] - AS_PREDICTED:
+        chosen = tried[predicted]
+    detail['up'] = dict(own=axis_name(own), predicted=axis_name(predicted), taken=axis_name(chosen['axis']),
+                        costs={axis_name(axis): round(row['cost'], 4) for axis, row in tried.items()})
+    model, x = chosen['model'], chosen['x']
+    if not standing:
+        A, t, _ = _uniform_pose(x, model, f, False)
+        bottom = float((model.hull @ A.T + t)[:, 1].min()) - f
+        detail['standing']['fitted_bottom_m'] = round(bottom, 4)
+        if abs(bottom) <= FORK_BOTTOM:
+            standing = True
+            detail['standing']['decided_by'] = 'fit'
+            x, cost, count = _refine(model, scorer, x[:4], chosen['bound'][:4], True, f)
+            chosen = dict(chosen, x=x, cost=cost, refine_evaluations=chosen['refine_evaluations'] + count)
+    detail['standing']['standing'] = standing
+    if not standing:
+        warnings.append('NOT_ON_FLOOR')
+    if guide:
+        up = poses[guide[0]]['rotation'] @ chosen['stood'].T @ geometry.UP
+        tilt = math.degrees(math.acos(float(np.clip(up[1] / np.linalg.norm(up), -1, 1))))
+        detail['tilt_deg'] = round(tilt, 2)
+        if tilt > TILT_DEG:
+            warnings.append('TILT_CORRECTED')
+    detail['search'] = dict(starts=chosen['first']['starts'], evaluations=chosen['first']['evaluations'], runs=chosen['first']['runs'],
+                            refine_evaluations=chosen['refine_evaluations'], floaters=chosen['floaters'],
+                            attached=chosen['attached'])
+
+    # the uniform fit, measured exactly
+    A0, t0, _ = _uniform_pose(x, model, f, standing)
+    psi0, s0 = _wrap(float(x[0])), float(np.exp(x[1]))
+    uniform = _describe(scorer, model, A0, t0)
+
+    # per-axis step (fit_axes): psi +-10 degrees, each scale +-15 %, t_x / t_z +-10 cm, from the uniform fit
+    y0 = [psi0, math.log(s0), math.log(s0), math.log(s0), t0[0], t0[2]] + ([] if standing else [t0[1]])
+    bound = ([(psi0 - AXIS_TURN, psi0 + AXIS_TURN)] + [(math.log(s0 * (1 - AXIS_SCALE)), math.log(s0 * (1 + AXIS_SCALE)))] * 3
+             + [(t0[0] - AXIS_SHIFT, t0[0] + AXIS_SHIFT), (t0[2] - AXIS_SHIFT, t0[2] + AXIS_SHIFT)]
+             + ([] if standing else [(t0[1] - AXIS_SHIFT, t0[1] + AXIS_SHIFT)]))
+
+    def axes_cost(y):
+        A, t, inverse = _axes_pose(y, model, f, standing)
+        return scorer.cost(model, A, t, level='search', inverse=inverse)[0]
+
+    result = _minimize(axes_cost, y0, bound)
+    A1, t1, _ = _axes_pose(result.x, model, f, standing)
+    axes = _describe(scorer, model, A1, t1)
+    scale1 = np.exp(np.asarray(result.x[1:4], float))
+    gain = uniform['cost'] - axes['cost']
+    cleared = violates(uniform) and not violates(axes)
+    rise = axes['parts']['lidar_median_m'] - uniform['parts']['lidar_median_m']
+    kept = bool((gain >= AXIS_GAIN or cleared) and rise <= AXIS_MEDIAN)
+    factors = scale1 / s0
+    detail['axes'] = dict(kept=kept, factors=np.round(factors, 4).tolist(), cost_gain_m=round(gain, 4), violation_cleared=cleared,
+                          median_rise_m=round(rise, 4), evaluations=int(result.nfev), uniform=uniform['parts'], per_axis=axes['parts'])
+    if kept:
+        yaw, scale, t, final = _wrap(float(result.x[0])), scale1, t1, axes
+        if (np.abs(factors - 1) > PROPORTIONS).any():
+            warnings.append('PROPORTIONS_ADJUSTED')
+    else:
+        yaw, scale, t, final = psi0, np.full(3, s0), t0, uniform
+    if (seg.stats or {}).get('round_footprint'):          # S5: a round footprint, the front is a convention
+        warnings.append('YAW_AMBIGUOUS')
+    if views:
+        first = views[0]
+        try:
+            detail['view0'] = dict(frame_id=int(first.frame_id), centre=plain(capture.by_id(first.frame_id).centre))
+        except (KeyError, AttributeError):
+            detail['view0'] = dict(frame_id=int(first.frame_id))
+    detail['convention'] = dict(up=axis_name(chosen['axis']), front='canonical +Z (after standing up)', width='canonical X extent',
+                                depth='canonical Z extent', flipped=chosen['axis'] == (1, -1),
+                                placement='X_world = R_y(yaw) vertices + t; vertices = U diag(scale); U = V stood^T')
+    record = _record(model, chosen['stood'], chosen['axis'] == (1, -1), yaw, scale, t, standing, final, scorer, warnings, detail)
+    record.detail['seconds'] = round(time.perf_counter() - started, 2)
+    return record
+def _describe(scorer, model, A, t):
+    """The exact numbers of the pose X = A u + t (Scorer.describe on the posed mesh)."""
+    world = model.U @ A.T + t
+    parts, D, cost, item = scorer.describe(world, model.faces, model.samples @ A.T + t, _yaw_of(A))
+    return dict(parts=parts, D=D, cost=cost, item=item)
+def violates(final):
+    """An extent on the item's axes outside the bounds [lo, hi] of B1's side there."""
+    D, item = final['D'], final['item']
+    return bool(((D < item['lo']) | (D > item['hi'])).any())
+def _record(model, stood, flipped, yaw, scale, t, standing, final, scorer, warnings, detail):
+    """The Fit record of a final pose, with usable()'s verdict."""
+    vertices = model.U * np.asarray(scale, float)
+    dims = np.ptp(vertices, axis=0)
+    parts, item = final['parts'], final['item']
+    accepted, reason = acceptance(parts, dims, item['L'], item['closed'])
+    names = ('width', 'height', 'depth')
+    detail = dict(detail, B1_on_item_axes=dict(sides=dict(zip(names, np.round(item['L'], 4).tolist())),
+                                               closed=dict(zip(names, item['closed'].tolist())), x_along=item['x_along'],
+                                               turn_deg=round(item['turn_deg'], 2)))
+    return Fit(stood=np.asarray(stood, float), flipped=bool(flipped), yaw=float(yaw), scale=np.asarray(scale, float), t=np.asarray(t, float),
+               standing=bool(standing), vertices=vertices, faces=model.faces.copy(),
+               colours=None if model.colours is None else np.asarray(model.colours),
+               dims=dims, parts=parts, accepted=accepted, reason=reason, warnings=list(dict.fromkeys(warnings)), detail=detail)
+def acceptance(parts, D, L, closed):
+    """usable() without RoomPlan: on its LiDAR (median at most CLOSE_MEDIAN, CLOSE_SHARE within 3 cm, the
+    bottom within CLOSE_FLOOR of the floor), or a cost of at most WORST_SCORE with every extent D on a closed axis
+    within limits() of B1's side L there (D, L, closed on the item's axes). Returns (accepted, reason)."""
+    import os                                                       # a wall- or ceiling-mounted fixture (air conditioner,
+    mounted = os.environ.get('FURNITURE_MOUNTED') == '1'            # ceiling drying rack): its bottom is not on the floor
+    close = (parts['lidar_median_m'] <= CLOSE_MEDIAN and parts['lidar_within_3cm'] >= CLOSE_SHARE
+             and (mounted or abs(parts['floor_gap_m']) <= CLOSE_FLOOR))
+    if close:
+        return True, None
+    off = []
+    for name, extent, side, shut in zip(('width', 'height', 'depth'), D, L, closed):
+        if not shut or side <= 0:
+            continue
+        low, high = limits(side)
+        ratio = extent / side
+        if ratio < low or ratio > high:
+            off.append(f'{name} {ratio:.2f}x the measured {side:.2f} m')
+    if parts['cost_m'] <= WORST_SCORE and not off:
+        return True, None
+    why = [f"LiDAR median {parts['lidar_median_m'] * 100:.1f} cm with {parts['lidar_within_3cm'] * 100:.0f} % within 3 cm"]
+    if abs(parts['floor_gap_m']) > CLOSE_FLOOR and os.environ.get('FURNITURE_MOUNTED') != '1':
+        why.append(f"bottom {parts['floor_gap_m'] * 100:+.1f} cm from the floor")
+    if parts['cost_m'] > WORST_SCORE:
+        why.append(f"cost {parts['cost_m'] * 100:.1f} cm over {WORST_SCORE * 100:.0f} cm")
+    why += off
+    return False, '; '.join(why)
 
 
 COMMANDS = {}

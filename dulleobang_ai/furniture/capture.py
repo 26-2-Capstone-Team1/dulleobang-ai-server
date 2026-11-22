@@ -729,6 +729,13 @@ def score(rating) -> float:
              * min(1.0, math.sqrt(rating.pixels * rating.pixel_scale / FULL_PIXELS)) * min(1.0, rating.lidar / FULL_LIDAR)
              * (1.0 - rating.covered) * max(0.5, 1.0 - (rating.blur_px or 0.0) / BLUR_PX) * min(1.0, rating.sharpness))
     return float(value * (BORDER_WEIGHT if rating.touches_border else 1.0))
+def _angle_deg(one, other):
+    return math.degrees(math.acos(float(np.clip(np.dot(one.direction, other.direction), -1.0, 1.0))))
+def gain(rating, chosen) -> float:
+    """sam3d_scene.choose_views' gain: the score, times 0.25 + 0.75 min(1, angle / SPREAD) with angle the smallest
+    angle (seen from B1's centre) to a chosen view."""
+    angle = min((_angle_deg(rating, other) for other in chosen), default=180.0)
+    return rating.score * (GAIN_FLOOR + (1 - GAIN_FLOOR) * min(1.0, angle / SPREAD_DEG))
 def yaw_span_deg(yaws) -> float:
     """The smallest arc (degrees) that holds every yaw: 360 minus the largest gap between neighbours round the circle."""
     yaws = np.sort(np.asarray(yaws, float) % 360.0)

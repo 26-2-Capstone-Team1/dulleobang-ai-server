@@ -168,6 +168,10 @@ def turn_image(img, t):
 def unturn_image(img, t):
     """Undo turn_image(img, t)."""
     return np.ascontiguousarray(np.rot90(img, t))
+def R_y(psi):
+    """Rotation by psi radians about +y: [[c, 0, s], [0, 1, 0], [-s, 0, c]]."""
+    c, s = np.cos(psi), np.sin(psi)
+    return np.array([[c, 0., s], [0., 1., 0.], [-s, 0., c]])
 def rotation_angle_deg(R):
     """Angle of a rotation matrix, degrees 0..180."""
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
@@ -176,6 +180,14 @@ def view_yaw_deg(position, centre):
     (FurnitureShots.swift:306). 0 is a camera on the +z side of the centre."""
     d = np.asarray(position, float) - np.asarray(centre, float)
     return np.degrees(np.arctan2(d[..., 0], d[..., 2]))
+def similarity(source, target):
+    """Scale, rotation, translation with target = scale * source @ rotation.T + translation (Umeyama). A copy of"""
+    a, b = source - source.mean(0), target - target.mean(0)
+    u, d, vt = np.linalg.svd(b.T @ a / len(a))
+    sign = np.sign(np.linalg.det(u @ vt))
+    rotation = u @ np.diag([1, 1, sign]) @ vt
+    scale = (d * [1, 1, sign]).sum() / (a ** 2).sum(1).mean()
+    return scale, rotation, target.mean(0) - scale * source.mean(0) @ rotation.T
 def min_area_rect(xz, trim=(1, 99), step_deg=0.5):
     """    depthbox_test.py / depthbox_vote.py, which measured the chair to a few cm): yaw in [0, pi/2), axes
     a1 = (cos yaw, sin yaw) and a2 = (-sin yaw, cos yaw); sides = the extents between the trim percentiles along a1 and
@@ -462,6 +474,43 @@ class View:
 
     def to_json(self):
         return _record_json(self)
+@dataclass(eq=False)
+class ForkResult:
+    """S10 (refit.load_fork_result): MV-SAM3D's canonical mesh and its posed copies in the world."""
+    vertices: np.ndarray               # (N, 3) canonical mesh (result.glb), Y up
+    faces: np.ndarray                  # (M, 3) int
+    colours: np.ndarray | None = None  # sRGB uint8 (N, 3)
+    posed: dict[str, np.ndarray] = field(default_factory=dict)   # pose name -> world vertices, the same order as `vertices`
+    output_dir: Path | None = None
+    run: dict = field(default_factory=dict)                      # the runs.json row
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        return _record_json(self, leave_out=('vertices', 'faces', 'colours', 'posed'), vertices=_extent(self.vertices),
+                            faces=int(len(self.faces)), coloured=self.colours is not None,
+                            posed={name: _extent(points) for name, points in self.posed.items()})
+@dataclass(eq=False)
+class Fit:
+    """S11 (refit.fit): the metric fit of the canonical mesh in the world, X = R_y(yaw) (diag(scale) u) + t."""
+    stood: np.ndarray                  # (3, 3) rotation that stands the canonical mesh up
+    flipped: bool                      # upside-down canonical turned about canonical z
+    yaw: float
+    scale: np.ndarray                  # (3,) per item axis
+    t: np.ndarray                      # (3,)
+    standing: bool
+    vertices: np.ndarray               # final item-frame vertices U diag(scale) (NOT yet centred), float64
+    faces: np.ndarray
+    colours: np.ndarray | None
+    dims: np.ndarray                   # (3,) AABB extents of `vertices`: width X, height Y, depth Z
+    parts: dict                        # lidar_median_m, lidar_within_3cm, seen_through_m, box_term_m, cost_m, floor_gap_m
+    accepted: bool
+    reason: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        return _record_json(self, leave_out=('vertices', 'faces', 'colours'), yaw_deg=math.degrees(self.yaw),
+                            vertices=_extent(self.vertices), faces=int(len(self.faces)), coloured=self.colours is not None)
 
 
 COMMANDS = {}
