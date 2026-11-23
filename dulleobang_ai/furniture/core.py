@@ -175,6 +175,11 @@ def R_y(psi):
 def rotation_angle_deg(R):
     """Angle of a rotation matrix, degrees 0..180."""
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
+def wrap_deg(angle):
+    """Angle(s) in degrees wrapped to (-180, 180]."""
+    wrapped = (np.asarray(angle, float) + 180.0) % 360.0 - 180.0
+    wrapped = np.where(wrapped == -180.0, 180.0, wrapped)
+    return float(wrapped) if np.ndim(wrapped) == 0 else wrapped
 def view_yaw_deg(position, centre):
     """Yaw of a camera position about an item centre, degrees: atan2(a_x - c_x, a_z - c_z), the app's viewYaw
     (FurnitureShots.swift:306). 0 is a camera on the +z side of the centre."""
