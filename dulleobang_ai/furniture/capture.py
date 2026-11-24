@@ -2,7 +2,7 @@
 show it best, and the files SAM 3D reads.
 """
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import json
 import math
@@ -12,10 +12,11 @@ import sys
 from PIL import Image
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+import cv2
 import numpy as np
 
 from . import core as geometry, capture as capture_io, capture as fork_io
-from .core import INSUFFICIENT_FRAMES, RECONSTRUCTION_FAILED, FurnitureError, plain, NO_DEPTH_MESSAGE, SCALE_UNRELIABLE, Floor, Located
+from .core import INSUFFICIENT_FRAMES, RECONSTRUCTION_FAILED, FurnitureError, plain, ordered_warnings, View, NO_DEPTH_MESSAGE, SCALE_UNRELIABLE, Floor, Located
 
 
 MIN_FRAMES = 12            # the backend's minimum for a furniture capture (CaptureManifestNormalizer.java:63-64)
@@ -573,6 +574,10 @@ def _quality(frames, notes):
             sources[frame.depth_source] = sources.get(frame.depth_source, 0) + 1
     if sources:
         notes['depth_sources'] = sources
+def read_rgb(frame) -> np.ndarray:
+    """The photo as stored, uint8 (H, W, 3) RGB. Never EXIF-transposed: K is for these pixels."""
+    with Image.open(frame.image) as image:
+        return np.array(image.convert('RGB'))
 def read_depth(capture, frame):
     """(z float32 (h, w) metres, 0 = none; confidence uint8 (h, w)) of one frame, sensor orientation, or None when the
     frame has no depth or its files fail the checks of load_capture. Missing confidence reads as MISSING_CONFIDENCE."""
@@ -682,6 +687,233 @@ CHECK_MARGIN = 0.05        # B1 grown by 5 cm
 CHECK_LOW, CHECK_FAIL = 0.7, 0.3   # warn CONVENTION_CHECK_LOW under 0.7, RECONSTRUCTION_FAILED under 0.3
 CHECK_ERODE_PX = 2         # the mask eroded by 2 px of a 960 px wide pointmap grid, as sam3d_world.measured_points'
 CHECK_GRID_WIDTH = 960
+@dataclass(eq=False)
+class ViewCamera:
+    """One view's camera as the fork gets it: the photo turned `turns` quarters clockwise (and shrunk when its longest
+    side is over MAX_SIDE), and the pointmap grid at POINTMAP_SCALE of that image."""
+    turns: int
+    K: np.ndarray              # 3 x 3 of the written image
+    C: np.ndarray              # 4 x 4 OpenCV camera-to-world of the turned camera (C_k')
+    size: tuple                # (width, height) of the written image
+    K_grid: np.ndarray         # 3 x 3 of the pointmap grid
+    grid: tuple                # (width, height) of the pointmap grid
+    shrink: float              # written image / turned photo, 1 unless the photo is over MAX_SIDE
+
+    def sensor(self, size):
+        """(width, height) of the turned `size` in the sensor's orientation."""
+        return tuple(size) if self.turns % 2 == 0 else (size[1], size[0])
+def view_camera(frame, turns, max_side=MAX_SIDE) -> ViewCamera:
+    """The camera of `frame` with its photo turned `turns` quarters clockwise, shrunk to max_side when larger, and its
+    pointmap grid. Sizes are whole pixels; each K follows its size by geometry.scaled (pixel centres at whole numbers)."""
+    turns = int(turns) % 4
+    K, C, width, height = geometry.turn_camera(frame.K, frame.C, frame.width, frame.height, turns)
+    shrink = min(1.0, float(max_side) / max(width, height))
+    if shrink < 1.0:
+        small = max(1, int(round(width * shrink))), max(1, int(round(height * shrink)))
+        K = geometry.scaled(K, (small[0] / width, small[1] / height))
+        width, height = small
+    grid = max(1, int(width * POINTMAP_SCALE)), max(1, int(height * POINTMAP_SCALE))
+    K_grid = geometry.scaled(K, (grid[0] / width, grid[1] / height))
+    return ViewCamera(turns=turns, K=K, C=C, size=(int(width), int(height)), K_grid=K_grid, grid=grid, shrink=shrink)
+def lidar_depth(capture, frame, turns, K, width, height) -> np.ndarray:
+    """LiDAR depth of one frame as seen by its turned photo's camera at intrinsics K and width x height (a pointmap
+    grid): metres along the optical axis, 0 where LiDAR has nothing to say. A port of sam3d_scene.lidar_depth with the
+    frame's own depth K (V14) in place of the room's shared camera.
+
+    LiDAR keeps confidence >= 1 and 0.2-6 m (mesh_pipeline.Capture.depth). A pixel on a depth edge mixes the surfaces
+    on both sides and is dropped (capture_io.off_edges, the same rule), and values are interpolated only between
+    neighbours that survive: z = bilinear(z valid) / bilinear(valid) where that weight is over 0.5."""
+    turns = int(turns) % 4
+    read = capture_io.read_depth(capture, frame)
+    if read is None:
+        return np.zeros((height, width), np.float32)
+    z, confidence = read
+    z = np.where((confidence >= MIN_CONFIDENCE) & (z > DEPTH_NEAR) & (z < DEPTH_FAR), z, 0).astype(np.float32)
+    valid = capture_io.off_edges(z)
+    K_depth, _, _, _ = geometry.turn_camera(capture_io.depth_K(capture, frame), frame.C, z.shape[1], z.shape[0], turns)
+    z, valid = geometry.turn_image(z, turns), geometry.turn_image(valid, turns).astype(np.float32)
+    v, u = np.mgrid[:height, :width].astype(np.float64)
+    map_x = ((u - K[0, 2]) / K[0, 0] * K_depth[0, 0] + K_depth[0, 2]).astype(np.float32)
+    map_y = ((v - K[1, 2]) / K[1, 1] * K_depth[1, 1] + K_depth[1, 2]).astype(np.float32)
+    weight = cv2.remap(valid, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    depth = cv2.remap(np.ascontiguousarray(z * valid), map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return np.where(weight > 0.5, depth / np.maximum(weight, 1e-6), 0).astype(np.float32)
+def camera_points(z, K) -> np.ndarray:
+    """OpenCV camera points of a depth map (H x W x 3: x right, y down, z forward), NaN where there is no depth, which
+    is how SAM 3D marks a pixel without geometry (sam3d_scene.camera_points)."""
+    v, u = np.mgrid[:z.shape[0], :z.shape[1]]
+    z = np.where(z > 0, z, np.nan)
+    return np.stack([(u - K[0, 2]) / K[0, 0] * z, (v - K[1, 2]) / K[1, 1] * z, z], axis=-1).astype(np.float32)
+def grid_mask(mask, camera) -> np.ndarray:
+    """A sensor-orientation mask of any size (S5's half-size masks) on the view's turned pointmap grid (nearest)."""
+    width, height = camera.sensor(camera.grid)
+    return geometry.turn_image(capture_io.resample_mask(mask, (height, width)), camera.turns)
+def image_mask(mask, camera) -> np.ndarray:
+    """A sensor-orientation mask of any size at the view's written image size, turned: bilinear, then cut at 0.5."""
+    width, height = camera.sensor(camera.size)
+    mask = np.asarray(mask, bool)
+    if mask.shape != (height, width):
+        mask = cv2.resize(mask.astype(np.float32), (width, height), interpolation=cv2.INTER_LINEAR) > 0.5
+    return geometry.turn_image(mask, camera.turns)
+def view_photo(frame, camera) -> np.ndarray:
+    """The frame's photo as the fork gets it: turned upright, shrunk to the camera's size when it was over MAX_SIDE."""
+    rgb = geometry.turn_image(capture_io.read_rgb(frame), camera.turns)
+    if (rgb.shape[1], rgb.shape[0]) != tuple(camera.size):
+        rgb = cv2.resize(rgb, tuple(camera.size), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(rgb)
+def clear_stale(out) -> list:
+    """Remove what an earlier S8 of this job left for obj00 (images, masks, the DA3-format files, a preprocessing
+    report, views.json) and the obj00 row of runs.json; returns the removed names (relative to out)."""
+    out = Path(out)
+    removed = []
+    for folder in (out / 'scenes' / SCENE / 'images', out / 'scenes' / SCENE / MASK_PROMPT, out / 'da3' / SCENE):
+        if folder.is_dir():
+            for path in sorted(folder.iterdir()):
+                if path.is_file() or path.is_symlink():
+                    path.unlink()
+                    removed.append(str(path.relative_to(out)))
+    for path in (out / 'scenes' / SCENE / 'segmentation_report.json', out / 'views.json'):
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+            removed.append(str(path.relative_to(out)))
+    runs = out / 'runs.json'
+    if runs.is_file():
+        try:
+            rows = json.loads(runs.read_text())
+        except (OSError, ValueError):
+            rows = None
+        if isinstance(rows, dict) and SCENE in rows:
+            rows.pop(SCENE)
+            runs.write_text(json.dumps(rows, indent=1))
+            removed.append(f'runs.json[{SCENE}]')
+    return removed
+def write_geometry(folder, images, depths, intrinsics, poses, world_to_aligned, colours):
+    """da3_output.npz and scene.glb as the fork reads them: sam3d_scene.write_geometry with per-view intrinsics.
+    Returns (hf_alignment, the scene.glb points in the aligned frame). Fewer than MIN_CLOUD points with depth over
+    all views: RECONSTRUCTION_FAILED (the fork would refuse the scene before loading its weights)."""
+    import trimesh
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    points = [camera_points(z, K) for z, K in zip(depths, intrinsics)]
+    cloud, colour = [], []
+    for pose, local, rgb in zip(poses, points, colours):
+        local, rgb = local[::CLOUD_STEP, ::CLOUD_STEP].reshape(-1, 3), rgb[::CLOUD_STEP, ::CLOUD_STEP].reshape(-1, 3)
+        keep = np.isfinite(local[:, 2])
+        to_aligned = world_to_aligned @ pose
+        cloud.append(local[keep] @ to_aligned[:3, :3].T + to_aligned[:3, 3])
+        colour.append(rgb[keep])
+    cloud, colour = np.concatenate(cloud), np.concatenate(colour)
+    if len(cloud) < MIN_CLOUD:
+        raise FurnitureError(RECONSTRUCTION_FAILED, f'the chosen views hold {len(cloud)} LiDAR points on their pointmap grids '
+                             f'(every {CLOUD_STEP}rd pixel), the fork needs {MIN_CLOUD}', stage='S8')
+    extrinsics = np.stack([np.linalg.inv(pose) @ poses[0] for pose in poses])
+    np.savez(folder / 'da3_output.npz', depth=np.stack(depths).astype(np.float32),
+             pointmaps_sam3d=np.ascontiguousarray(np.stack(points).transpose(0, 3, 1, 2)), extrinsics=extrinsics,
+             intrinsics=np.stack(intrinsics).astype(np.float64), image_files=np.array([str(path) for path in images]),
+             process_res=np.array(int(max(depths[0].shape))))
+    alignment = world_to_aligned @ poses[0]                 # view 0's camera -> aligned frame
+    scene = trimesh.Scene()
+    scene.metadata['hf_alignment'] = alignment              # where Depth Anything 3's GLB export keeps it
+    scene.add_geometry(trimesh.points.PointCloud(vertices=cloud, colors=colour))
+    scene.export(folder / 'scene.glb')
+    return alignment, cloud
+def convention_check(depth, mask, K, alignment, world_to_aligned, box):
+    """Share of view 0's LiDAR under its eroded mask that lies in `box` grown by CHECK_MARGIN once taken to the world
+    through inv(world_to_aligned) @ alignment, and the number of points; (None, 0) without points."""
+    radius = max(1, int(round(CHECK_ERODE_PX * depth.shape[1] / CHECK_GRID_WIDTH)))
+    eroded = cv2.erode(np.asarray(mask, np.uint8), np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) > 0
+    if not (eroded & (depth > 0)).any():                     # a mask thinner than the erosion: its plain pixels
+        eroded = np.asarray(mask, bool)
+    local = camera_points(depth, K)[eroded & (depth > 0)].astype(np.float64)
+    if not len(local):
+        return None, 0
+    to_world = np.linalg.inv(world_to_aligned) @ alignment
+    world = local @ to_world[:3, :3].T + to_world[:3, 3]
+    return float(box.contains(world, margin=CHECK_MARGIN).mean()), int(len(local))
+def _direction(frame, centre):
+    offset = frame.centre - centre
+    return offset / max(float(np.linalg.norm(offset)), 1e-9)
+def write_fork_inputs(capture, views, seg, floor, out: Path, category=None, max_side=MAX_SIDE) -> dict:
+    """S8: the fork's input for `views` (records.View, view 0 first, one shared turn) in `out` (WORK/sam3d), from S5's
+    masks (seg.masks, half size, sensor orientation) and B1 (seg.box). floor: records.Floor (or a number), the y the
+    aligned frame puts at 0. Returns the content written to out/views.json, which also holds the self-check
+    (`self_check`) and this stage's warnings (`warnings`: CONVENTION_CHECK_LOW). Raises FurnitureError
+    RECONSTRUCTION_FAILED when the self-check share is under CHECK_FAIL or the views carry under MIN_CLOUD points;
+    ValueError for views that break this contract (none, mixed turns, a frame without a mask)."""
+    views = list(views)
+    if not views:
+        raise ValueError('write_fork_inputs needs at least one view')
+    turns = {int(view.turns) % 4 for view in views}
+    if len(turns) != 1:
+        raise ValueError(f'the views must share one turn (one image size for the fork), got turns {sorted(turns)}')
+    missing = [view.frame_id for view in views if view.frame_id not in seg.masks]
+    if missing:
+        raise ValueError(f'views without an S5 mask: {missing}')
+    out = Path(out)
+    f = float(getattr(floor, 'y', floor))
+    world_to_aligned = geometry.world_to_aligned(f)
+    scene_dir = out / 'scenes' / SCENE
+    image_dir, mask_dir, da3_dir = scene_dir / 'images', scene_dir / MASK_PROMPT, out / 'da3' / SCENE
+    removed = clear_stale(out)
+    for folder in (image_dir, mask_dir, da3_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    images, depths, intrinsics, poses, colours, grid_masks, rows = [], [], [], [], [], [], []
+    centre = seg.box.centre
+    for order, view in enumerate(views):
+        frame = capture.by_id(view.frame_id)
+        camera = view_camera(frame, view.turns, max_side)
+        rgb = view_photo(frame, camera)
+        mask = image_mask(seg.masks[frame.frame_id], camera)
+        target = image_dir / f'{order}.png'
+        Image.fromarray(rgb).save(target, compress_level=3)                         # uint8 H x W x 3: an RGB PNG
+        rgba = np.dstack([rgb * mask[..., None], mask.astype(np.uint8) * 255])       # like the fork's example masks
+        Image.fromarray(rgba).save(mask_dir / f'{order}.png', compress_level=3)     # uint8 H x W x 4: RGBA
+        depth = lidar_depth(capture, frame, camera.turns, camera.K_grid, *camera.grid)
+        on_grid = grid_mask(seg.masks[frame.frame_id], camera)
+        images.append(target.resolve())
+        depths.append(depth)
+        intrinsics.append(camera.K_grid)
+        poses.append(camera.C)
+        colours.append(cv2.resize(rgb, camera.grid, interpolation=cv2.INTER_AREA))
+        grid_masks.append(on_grid)
+        rows.append(dict(order=order, image=f'images/{order}.png', size=list(camera.size), pointmap_size=list(camera.grid),
+                         K=camera.K, K_pointmap=camera.K_grid, camera_to_world=camera.C, shrink=camera.shrink,
+                         mask_pixels=int(mask.sum()), pointmap_lidar=float((depth[on_grid] > 0).mean()) if on_grid.any() else 0.0,
+                         direction=_direction(frame, centre)))
+    sizes = {depth.shape for depth in depths}
+    if len(sizes) != 1:                                      # one turn and one photo size give one grid; anything else is a bug
+        raise ValueError(f'the views do not share one pointmap size: {sorted(sizes)}')
+
+    alignment, cloud = write_geometry(da3_dir, images, depths, intrinsics, poses, world_to_aligned, colours)
+    share, count = convention_check(depths[0], grid_masks[0], intrinsics[0], alignment, world_to_aligned, seg.box)
+    check = dict(share=share, points=count, margin_m=CHECK_MARGIN, warn_below=CHECK_LOW, fail_below=CHECK_FAIL)
+    if share is not None and share < CHECK_FAIL:
+        raise FurnitureError(RECONSTRUCTION_FAILED, f"S8 convention self-check: {share:.0%} of view 0's {count} LiDAR points under "
+                             f"its eroded mask, taken to the world through the written hf_alignment, lie in B1 grown by "
+                             f"{CHECK_MARGIN * 100:.0f} cm (under {CHECK_FAIL:.0%}): a camera-convention bug, or a view-0 mask "
+                             f"on something other than B1's item", stage='S8')
+    warnings = ['CONVENTION_CHECK_LOW'] if share is not None and share < CHECK_LOW else []
+
+    first = rows[0]['direction']
+    entries = []
+    for view, row in zip(views, rows):
+        entry = view.to_json()
+        angle = float(np.degrees(np.arccos(np.clip(np.dot(row['direction'], first), -1.0, 1.0))))
+        entry.update(degrees_from_reference=angle, **{key: value for key, value in row.items() if key != 'direction'})
+        entries.append(entry)
+    content = dict(world_to_aligned=world_to_aligned, floor=f, ground_plane=GROUND_PLANE, mask_prompt=MASK_PROMPT,
+                   pointmap_scale=POINTMAP_SCALE,
+                   objects=[dict(scene=SCENE, name=NAME, category=category, generate=True,
+                                 frames=[int(view.frame_id) for view in views], camera0_to_world=poses[0],
+                                 turns=int(next(iter(turns))), image_size=rows[0]['size'], pointmap_size=rows[0]['pointmap_size'],
+                                 reference_lidar_in_box=share, scene_points=int(len(cloud)), views=entries)],
+                   self_check=check, warnings=warnings,
+                   removed=[name for name in removed if name.startswith('runs.json[')                 # what is gone for good
+                            or (name != 'views.json' and not (out / name).exists())])
+    content = plain(content)
+    (out / 'views.json').write_text(json.dumps(content, indent=1))
+    return content
 
 
 GRID_STEPS = 9             # B1's 9 x 9 x 9 grid (sam3d_scene.box_grid)
@@ -713,6 +945,80 @@ BACK_SPAN_DEG = 180.0      # BACK_NOT_SEEN
 TOP_DEG = 15.0             # TOP_NOT_SEEN
 BLURRY = 0.8               # BLURRY_VIEWS
 LIGHT_EV = 0.5             # MIXED_LIGHTING: log2(exposure time x ISO) within +-0.5 of the median
+@dataclass(eq=False)
+class Rating:
+    """One accepted frame as a view: the measurements, the score, and the gates it fails (`why`, empty = usable)."""
+    frame_id: int
+    turns: int
+    roll_deg: float
+    jump: bool
+    frame_usable: bool
+    blur_px: float | None
+    inside: float
+    fill: float
+    pixels: int
+    pixel_scale: float         # REFERENCE_AREA / photo area: pixels x pixel_scale is compared with MIN_PIXELS, FULL_PIXELS
+    lidar: float
+    covered: float
+    contrast: float
+    touches_border: bool
+    yaw_deg: float
+    distance_m: float
+    elevation_deg: float
+    direction: np.ndarray      # unit vector from B1's centre to the camera
+    exposure_ev: float | None
+    torch: bool | None
+    sharpness: float = 1.0
+    score: float = 0.0
+    why: list = field(default_factory=list)
+    gain: float | None = None
+    pick: str | None = None    # 'reference', 'greedy' or 'high' once chosen
+
+    @property
+    def usable(self):
+        return not self.why
+
+    def row(self):
+        """The rating for report.json."""
+        return plain(dict(frame_id=self.frame_id, turns=self.turns, roll_deg=round(self.roll_deg, 2), inside=round(self.inside, 4),
+                          fill=round(self.fill, 4), pixels=self.pixels, lidar=round(self.lidar, 4), covered=round(self.covered, 4),
+                          sharpness=round(self.sharpness, 4), touches_border=self.touches_border, blur_px=self.blur_px,
+                          yaw_deg=round(self.yaw_deg, 2), elevation_deg=round(self.elevation_deg, 2),
+                          distance_m=round(self.distance_m, 3), score=round(self.score, 6), usable=self.usable, why=list(self.why),
+                          pick=self.pick))
+def outline_fill(uv, mask, width, height) -> float:
+    """How much of the outline of the projected points `uv` (photo pixels of a width x height photo, all in front of
+    the camera) the mask fills: mask pixels over the pixels of the points' convex hull inside the image, at most 1.
+    The hull is drawn at the mask's size (rate_view draws it at a quarter of the photo)."""
+    if len(uv) < 3:
+        return 0.0
+    mask = np.asarray(mask, bool)
+    scale = np.array([mask.shape[1] / width, mask.shape[0] / height])
+    points = np.rint((np.asarray(uv, float) + 0.5) * scale - 0.5).clip(-1e6, 1e6).astype(np.int32)
+    outline = np.zeros(mask.shape, np.uint8)
+    cv2.fillConvexPoly(outline, cv2.convexHull(points), 1)
+    return float(min(1.0, mask.sum() / max(int(outline.sum()), 1)))
+def crop_contrast(rgb, mask) -> float:
+    """var(Laplacian) of the photo's grey crop around the mask (its box + CROP_MARGIN on each side), resized so that
+    its longest side is SHARP_SIDE px: the same item size in pixels in every frame, so the number compares blur.
+    The mask may be smaller than the photo (S5's half size). 0 for an empty mask."""
+    mask = np.asarray(mask, bool)
+    rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+    if not len(rows):
+        return 0.0
+    height, width = rgb.shape[:2]
+    sy, sx = height / mask.shape[0], width / mask.shape[1]
+    top, bottom, left, right = rows[0] * sy, (rows[-1] + 1) * sy, cols[0] * sx, (cols[-1] + 1) * sx
+    grow_y, grow_x = CROP_MARGIN * (bottom - top), CROP_MARGIN * (right - left)
+    y0, y1 = max(0, int(math.floor(top - grow_y))), min(height, int(math.ceil(bottom + grow_y)))
+    x0, x1 = max(0, int(math.floor(left - grow_x))), min(width, int(math.ceil(right + grow_x)))
+    if y1 - y0 < 3 or x1 - x0 < 3:
+        return 0.0
+    grey = cv2.cvtColor(np.ascontiguousarray(rgb[y0:y1, x0:x1]), cv2.COLOR_RGB2GRAY)
+    factor = SHARP_SIDE / max(grey.shape)
+    size = (max(3, int(round(grey.shape[1] * factor))), max(3, int(round(grey.shape[0] * factor))))
+    grey = cv2.resize(grey, size, interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_LINEAR)
+    return float(cv2.Laplacian(grey, cv2.CV_64F).var())
 def touches_border(mask) -> bool:
     """The mask's box comes within BORDER_SHARE of the image size of a border (pixel centres at whole numbers, the
     image from -0.5 to size - 0.5)."""
@@ -723,12 +1029,74 @@ def touches_border(mask) -> bool:
     height, width = mask.shape
     return bool(rows[0] + 0.5 < BORDER_SHARE * height or height - 0.5 - rows[-1] < BORDER_SHARE * height
                 or cols[0] + 0.5 < BORDER_SHARE * width or width - 0.5 - cols[-1] < BORDER_SHARE * width)
+def exposure_ev(frame):
+    """log2(exposure time x ISO) of a frame, None when either is missing."""
+    if frame.exposure_s is None or frame.iso is None or frame.exposure_s <= 0 or frame.iso <= 0:
+        return None
+    return float(math.log2(frame.exposure_s * frame.iso))
+def rate(capture, frame, seg, mask=None) -> Rating:
+    """The measurements of one frame for S6 (score and gates come from finish()). `mask`: the item's mask (sensor
+    orientation, any size; default seg.masks[frame_id])."""
+    mask = np.asarray(seg.masks[frame.frame_id] if mask is None else mask, bool)
+    box = seg.box
+    grid = box.grid(GRID_STEPS)
+    uv, z = geometry.project(grid, frame.T, frame.K)
+    inside = float(geometry.in_image(uv, z, frame.width, frame.height, near=NEAR_M).sum() / len(grid))
+    fill = outline_fill(uv[z > NEAR_M], mask, frame.width, frame.height)
+    area = frame.width * frame.height
+    camera = fork_io.view_camera(frame, frame.turns)
+    depth = fork_io.lidar_depth(capture, frame, camera.turns, camera.K_grid, *camera.grid)
+    on_grid = fork_io.grid_mask(mask, camera)
+    centre = box.centre
+    offset = frame.centre - centre
+    distance = float(np.linalg.norm(offset))
+    horizontal = math.hypot(frame.centre[0] - box.centre_xz[0], frame.centre[2] - box.centre_xz[1])
+    return Rating(frame_id=int(frame.frame_id), turns=int(frame.turns), roll_deg=float(frame.roll_deg), jump=bool(frame.jump),
+                  frame_usable=bool(frame.usable), blur_px=frame.blur_px, inside=inside, fill=fill,
+                  pixels=int(round(mask.sum() * area / mask.size)), pixel_scale=REFERENCE_AREA / area,
+                  lidar=float((depth[on_grid] > 0).mean()) if on_grid.any() else 0.0,
+                  covered=float(np.clip(seg.covered.get(frame.frame_id, 0.0), 0.0, 1.0)),
+                  contrast=crop_contrast(capture_io.read_rgb(frame), mask), touches_border=touches_border(mask),
+                  yaw_deg=float(geometry.view_yaw_deg(frame.centre, centre)), distance_m=distance,
+                  elevation_deg=float(math.degrees(math.atan2(frame.centre[1] - box.top, horizontal))),
+                  direction=offset / max(distance, 1e-9), exposure_ev=exposure_ev(frame), torch=frame.torch)
 def score(rating) -> float:
     """the score of one rating (its sharpness already divided by the median)."""
     value = (rating.inside ** 2 * math.sqrt(max(rating.fill, 0.0))
              * min(1.0, math.sqrt(rating.pixels * rating.pixel_scale / FULL_PIXELS)) * min(1.0, rating.lidar / FULL_LIDAR)
              * (1.0 - rating.covered) * max(0.5, 1.0 - (rating.blur_px or 0.0) / BLUR_PX) * min(1.0, rating.sharpness))
     return float(value * (BORDER_WEIGHT if rating.touches_border else 1.0))
+def finish(ratings):
+    """In place: each rating's sharpness (its contrast over the median contrast of all of them; 1 when there is none),
+    score and failed gates."""
+    contrasts = [rating.contrast for rating in ratings if rating.contrast > 0]
+    median = float(np.median(contrasts)) if contrasts else 0.0
+    most = max((rating.inside for rating in ratings), default=0.0)
+    for rating in ratings:
+        rating.sharpness = rating.contrast / median if median > 0 else 1.0
+        rating.score = score(rating)
+        why = []
+        if not rating.frame_usable:
+            why.append('frame unusable')
+        if rating.jump:
+            why.append('pose jump')
+        if abs(rating.roll_deg) > MAX_ROLL_DEG:
+            why.append('roll')
+        if rating.pixels * rating.pixel_scale < MIN_PIXELS:
+            why.append('pixels')
+        if rating.inside < INSIDE_SHARE * most:
+            why.append('inside')
+        if rating.lidar < MIN_LIDAR:
+            why.append('lidar')
+        if rating.covered > MOST_COVERED:
+            why.append('covered')
+        if rating.score <= 0:
+            why.append('score')
+        rating.why = why
+    return ratings
+def yaw_gap(rating, others) -> float:
+    """Smallest yaw difference in degrees (0-180) from `rating` to any of `others`; 360 without others."""
+    return min((abs(geometry.wrap_deg(rating.yaw_deg - other.yaw_deg)) for other in others), default=360.0)
 def _angle_deg(one, other):
     return math.degrees(math.acos(float(np.clip(np.dot(one.direction, other.direction), -1.0, 1.0))))
 def gain(rating, chosen) -> float:
@@ -736,6 +1104,64 @@ def gain(rating, chosen) -> float:
     angle (seen from B1's centre) to a chosen view."""
     angle = min((_angle_deg(rating, other) for other in chosen), default=180.0)
     return rating.score * (GAIN_FLOOR + (1 - GAIN_FLOOR) * min(1.0, angle / SPREAD_DEG))
+def select(ratings, limit):
+    """The views among finished ratings (module docstring: turn, view 0, greedy, high, order). Returns (chosen ratings
+    in view order, notes); no chosen ratings when none is usable."""
+    usable = [rating for rating in ratings if rating.usable]
+    notes = dict(usable=len(usable), rated=len(ratings))
+    if not usable or limit < 1:
+        return [], notes
+    sums = {}
+    for rating in usable:
+        sums[rating.turns] = sums.get(rating.turns, 0.0) + rating.score
+    turn = max(sorted(sums), key=lambda t: sums[t])            # a tie goes to the smaller turn
+    pool = sorted((rating for rating in usable if rating.turns == turn), key=lambda rating: rating.frame_id)
+    notes.update(turn=turn, turn_scores={str(t): round(value, 6) for t, value in sorted(sums.items())}, same_turn=len(pool))
+
+    reference = [rating for rating in pool if rating.lidar >= REFERENCE_LIDAR] or pool
+    reference = [rating for rating in reference if abs(rating.roll_deg) <= REFERENCE_ROLL_DEG] or reference
+    first = max(reference, key=lambda rating: rating.score)
+    first.pick, first.gain = 'reference', first.score
+    chosen, best = [first], first.score
+    rest = [rating for rating in pool if rating is not first]
+    if __import__('os').environ.get('VIEW_PICK', 'spread') == 'spread':
+        rest = [rating for rating in rest if rating.score >= 0.4 * best]
+        while rest and len(chosen) < limit:
+            pick = max(rest, key=lambda rating: (round(min(_angle_deg(rating, other) for other in chosen), 1), rating.score))
+            pick.pick, pick.gain = 'spread', gain(pick, chosen)
+            chosen.append(pick)
+            rest.remove(pick)
+    while rest and len(chosen) < limit:
+        apart = [rating for rating in rest if yaw_gap(rating, chosen) >= MIN_GAP_DEG]
+        if not apart:
+            break
+        pick = max(apart, key=lambda rating: gain(rating, chosen))
+        value = gain(pick, chosen)
+        if value < GAIN_STOP * best:                            # what is left is far worse than view 0, or a repeat of it
+            break
+        pick.pick, pick.gain = 'greedy', value
+        chosen.append(pick)
+        rest.remove(pick)
+
+    # a view from above for the tops of tables and beds. Only a full set needs it: with room left,
+    # the greedy has already taken any such frame that stands apart, since a score of half view 0's gains at least
+    # 0.125 x view 0's score, over GAIN_STOP.
+    if len(chosen) == limit >= 2 and not any(rating.elevation_deg >= HIGH_DEG for rating in chosen):
+        high = sorted((rating for rating in pool if all(rating is not other for other in chosen)
+                       and rating.elevation_deg >= HIGH_DEG and rating.score >= HIGH_SCORE * best),
+                      key=lambda rating: (-rating.score, rating.frame_id))
+        for weakest in sorted(chosen[1:], key=lambda rating: (rating.gain, rating.frame_id)) if high else ():
+            others = [rating for rating in chosen if rating is not weakest]
+            placed = next((rating for rating in high if yaw_gap(rating, others) >= MIN_GAP_DEG), None)
+            if placed is not None:
+                placed.pick, placed.gain = 'high', gain(placed, others)
+                chosen[chosen.index(weakest)] = placed
+                weakest.pick = None
+                notes.update(high=placed.frame_id, replaced_for_high=weakest.frame_id)
+                break
+
+    others = sorted(chosen[1:], key=lambda rating: ((rating.yaw_deg - first.yaw_deg) % 360.0, rating.frame_id))
+    return [first] + others, notes
 def yaw_span_deg(yaws) -> float:
     """The smallest arc (degrees) that holds every yaw: 360 minus the largest gap between neighbours round the circle."""
     yaws = np.sort(np.asarray(yaws, float) % 360.0)
@@ -743,6 +1169,64 @@ def yaw_span_deg(yaws) -> float:
         return 0.0
     gaps = np.diff(np.r_[yaws, yaws[0] + 360.0])
     return float(360.0 - gaps.max())
+def view_warnings(chosen, accepted) -> list:
+    """S6's warnings from the chosen ratings and the ratings of every accepted frame."""
+    warnings = []
+    if len(chosen) < FEW_VIEWS:
+        warnings.append('FEW_VIEWS')
+    yaws = [rating.yaw_deg for rating in accepted]
+    if len({int((yaw % 360.0) // YAW_BIN_DEG) for yaw in yaws}) < MIN_YAW_BINS:
+        warnings.append('LOW_COVERAGE')
+    if yaw_span_deg(yaws) < BACK_SPAN_DEG:
+        warnings.append('BACK_NOT_SEEN')
+    if not any(rating.elevation_deg >= TOP_DEG for rating in accepted):
+        warnings.append('TOP_NOT_SEEN')
+    if any(rating.sharpness < BLURRY for rating in chosen):
+        warnings.append('BLURRY_VIEWS')
+    exposures = [rating.exposure_ev for rating in chosen if rating.exposure_ev is not None]
+    torches = {rating.torch for rating in chosen if rating.torch is not None}
+    if (exposures and max(abs(value - float(np.median(exposures))) for value in exposures) > LIGHT_EV) or len(torches) > 1:
+        warnings.append('MIXED_LIGHTING')
+    return ordered_warnings(warnings)
+def _view(rating, first, chosen):
+    others = [other for other in chosen if other is not rating]
+    return View(frame_id=rating.frame_id, turns=rating.turns, score=rating.score, inside=rating.inside, fill=rating.fill,
+                lidar=rating.lidar, covered=rating.covered, pixels=rating.pixels, yaw_deg=rating.yaw_deg,
+                distance_m=rating.distance_m, elevation_deg=rating.elevation_deg, sharpness=rating.sharpness,
+                touches_border=rating.touches_border,
+                detail=plain(dict(pick=rating.pick, gain=rating.gain, roll_deg=rating.roll_deg, blur_px=rating.blur_px,
+                                  exposure_ev=rating.exposure_ev, torch=rating.torch, direction=rating.direction,
+                                  degrees_from_reference=_angle_deg(rating, first),
+                                  nearest_yaw_gap_deg=yaw_gap(rating, others) if others else None)))
+def choose_views(capture, frames, seg, floor, limit=4, report=None) -> tuple[list[View], list[str]]:
+    """S6: up to `limit` views (records.View, view 0 first, one shared turn) among `frames` (default: the usable
+    frames) that S5 accepted (seg.masks), and S6's warnings. floor: records.Floor, only reported (B1 carries the
+    floor). `report`, when a dict, gets every rating and the choice's notes for report.json.
+    No usable frame: FurnitureError INSUFFICIENT_FRAMES."""
+    if limit < 1:
+        raise ValueError(f'limit is at least 1, got {limit}')
+    frames = capture.usable() if frames is None else list(frames)
+    accepted = [frame for frame in frames if frame.frame_id in seg.masks]
+    ratings = finish([rate(capture, frame, seg) for frame in accepted])
+    chosen, notes = select(ratings, limit)
+    if report is not None:                                     # plain JSON (no NaN) for report.json
+        report.update(plain(dict(notes=notes, limit=int(limit), floor=None if floor is None else float(getattr(floor, 'y', floor)),
+                                 ratings=[rating.row() for rating in ratings], chosen=[rating.frame_id for rating in chosen],
+                                 yaw_span_deg=round(yaw_span_deg([rating.yaw_deg for rating in ratings]), 2),
+                                 yaw_bins=len({int((rating.yaw_deg % 360.0) // YAW_BIN_DEG) for rating in ratings}),
+                                 highest_deg=max((round(rating.elevation_deg, 2) for rating in ratings), default=None))))
+    if not chosen:
+        reasons = {}
+        for rating in ratings:
+            for why in rating.why:
+                reasons[why] = reasons.get(why, 0) + 1
+        summary = ', '.join(f'{why} x{count}' for why, count in sorted(reasons.items(), key=lambda item: -item[1]))
+        raise FurnitureError(INSUFFICIENT_FRAMES, f'no usable view among {len(ratings)} accepted frames '
+                             f'({len(frames)} given, {len(seg.masks)} with an S5 mask)' + (f'; failed gates: {summary}' if summary else ''),
+                             stage='S6')
+    warnings = view_warnings(chosen, ratings)
+    first = chosen[0]
+    return [_view(rating, first, chosen) for rating in chosen], warnings
 
 
 MAX_FRAMES_floor = 60            # frames read for the floor, spread in time

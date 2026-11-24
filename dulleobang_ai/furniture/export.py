@@ -1012,7 +1012,12 @@ def main():
         raise SystemExit(f'commands: {", ".join(COMMANDS)}')
     command = sys.argv.pop(1)
     sys.argv[0] = command
-    result = COMMANDS[command]()
+    try:
+        result = COMMANDS[command]()
+    except SystemExit:
+        raise
+    except BaseException:
+        result = EXIT_BROKE if command == 'self_check' else 1
     sys.exit(result if isinstance(result, int) else 0)
 
 

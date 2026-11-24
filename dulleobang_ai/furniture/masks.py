@@ -56,6 +56,36 @@ def item_point(located) -> np.ndarray:
         if point is not None and np.all(np.isfinite(np.asarray(point, float))):
             return np.asarray(point, float).reshape(3)
     raise ValueError('located has neither X_g nor X')
+def choose_frames(capture, located, frames=None, limit=MASK_FRAMES) -> list:
+    """The frames S4 segments: the usable frames (or `frames`) in which the located item X_g projects
+    inside with a 5 % margin, 0.4-4 m away. With more than `limit`, one per azimuth bin of 360/limit degrees about
+    X_g (3 degrees for 120): the lowest blurPx, then the longer trackingNormalForS, then the earlier. In ts order."""
+    point = item_point(located)
+    pool = capture.usable() if frames is None else list(frames)
+    seeing = [frame for frame in pool if sees(frame, point)]
+    if len(seeing) > limit:
+        width = 360.0 / limit
+        best = {}
+        for frame in seeing:
+            yaw = float(geometry.view_yaw_deg(frame.centre, point))
+            key = int(((yaw + 180.0) % 360.0) // width)
+            rank = (frame.blur_px if frame.blur_px is not None else np.inf, -(frame.tracking_normal_s or 0.0), frame.ts)
+            if key not in best or rank < best[key][0]:
+                best[key] = (rank, frame)
+        seeing = [frame for _, frame in best.values()][:limit]
+    return sorted(seeing, key=lambda frame: frame.ts)
+def write_request(out_dir, frames, category=None, model=MODEL, threshold=THRESHOLD, mask_scale=MASK_SCALE) -> dict:
+    """WORK/masks/request.json for `frames` (capture_io.Frame list); returns its content. Clears what an earlier run
+    left in out_dir (candidates, done.json, upright copies), so a retry never reads stale masks."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    clear_outputs(out)
+    request = dict(model=model, threshold=float(threshold), mask_scale=float(mask_scale), category=_category(category),
+                   item_words=item_words(category), clutter_words=clutter_words(category),
+                   frames=[dict(frameId=int(frame.frame_id), image=str(Path(frame.image).resolve()), turns=int(frame.turns),
+                                width=int(frame.width), height=int(frame.height)) for frame in frames])
+    _write_json(out / 'request.json', request)
+    return request
 def read_request(path) -> dict:
     """request.json, checked: the keys this script needs, and each frame row's."""
     request = json.loads(Path(path).read_text(encoding='utf-8'))

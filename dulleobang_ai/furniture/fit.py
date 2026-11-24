@@ -1104,6 +1104,102 @@ STOOD = {(1, 1): np.eye(3),
          (0, -1): np.array([[0.0, 1, 0], [-1, 0, 0], [0, 0, 1]]),
          (2, 1): np.array([[1.0, 0, 0], [0, 0, 1], [0, -1, 0]]),     # +z up: a quarter turn about x
          (2, -1): np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])}
+def read_mesh(path, to_world=None):
+    """The triangle meshes of one of the fork's GLBs, joined in scene order with their node transforms applied (then
+    `to_world`, 4 x 4): vertices (N, 3) float64, faces (M, 3) int64, sRGB colours (N, 3) uint8 or None. Point clouds
+    (the merged scene's DA3 points) are left out; when some node or mesh names hold 'sam3d', only those are taken. The values of COLOR_0 are taken as they
+    are: the generator writes sRGB there (glb_io.py converts on the way out)."""
+    import trimesh
+    scene = trimesh.load(str(path), force='scene', process=False)
+    parts = []
+    for node in scene.graph.nodes_geometry:
+        transform, key = scene.graph[node]
+        mesh = scene.geometry[key]
+        if isinstance(mesh, trimesh.Trimesh) and len(mesh.faces):
+            parts.append((str(node), str(key), np.asarray(transform, float), mesh))
+    named = [part for part in parts if 'sam3d' in part[0] or 'sam3d' in part[1]]      # as calib_test.py found the real fork's
+    parts = named or parts
+    if not parts:
+        return np.zeros((0, 3)), np.zeros((0, 3), np.int64), None
+    vertices, faces, colours, coloured, offset = [], [], [], False, 0
+    for _, _, transform, mesh in parts:
+        points = np.asarray(mesh.vertices, float) @ transform[:3, :3].T + transform[:3, 3]
+        vertices.append(points)
+        faces.append(np.asarray(mesh.faces, np.int64) + offset)
+        offset += len(points)
+        colour = _vertex_colours(mesh)
+        coloured |= colour is not None
+        colours.append(colour if colour is not None else np.full((len(points), 3), 128, np.uint8))
+    vertices = np.concatenate(vertices)
+    if to_world is not None:
+        to_world = np.asarray(to_world, float)
+        vertices = vertices @ to_world[:3, :3].T + to_world[:3, 3]
+    return vertices, np.concatenate(faces), (np.concatenate(colours) if coloured else None)
+def _vertex_colours(mesh):
+    """A trimesh's colours per vertex (sRGB uint8, N x 3), from vertex or face colours or sampled from its texture."""
+    visual = mesh.visual
+    try:
+        if visual.kind in ('vertex', 'face'):
+            return np.asarray(visual.vertex_colors)[:, :3].astype(np.uint8)
+        if visual.kind == 'texture':
+            return np.asarray(visual.to_color().vertex_colors)[:, :3].astype(np.uint8)
+    except Exception:                                    # noqa: BLE001 - a texture trimesh cannot sample: no colours
+        return None
+    return None
+def load_fork_result(work_sam3d: Path) -> ForkResult:
+    """S10 steps 1-2: the canonical mesh of result.glb and the fork's posed copies in the world.
+
+    No runs.json, or no row for the object: S9 crashed before it wrote one, which pipeline.py classifies (SPEC section
+    6); here that is a plain RuntimeError (INTERNAL_ERROR). No result.glb, or an empty mesh: RECONSTRUCTION_FAILED.
+    A posed copy whose vertex count differs from result.glb's is dropped and noted in detail['posed_notes']."""
+    work = Path(work_sam3d)
+    runs_path = work / 'runs.json'
+    if not runs_path.is_file():
+        raise RuntimeError(f'{runs_path} is missing: MV-SAM3D wrote no record')
+    row = json.loads(runs_path.read_text()).get(SCENE)
+    if row is None:
+        raise RuntimeError(f'{runs_path} has no row {SCENE!r}')
+    output = Path(row['output']) if row.get('output') else None
+    if output is not None and not output.is_absolute():
+        output = work / output
+    canonical = None if output is None else output / 'result.glb'
+    if canonical is None or not canonical.is_file():
+        raise FurnitureError(RECONSTRUCTION_FAILED, f"MV-SAM3D left no result.glb ({row.get('error', 'no error recorded')}; "
+                             f'output {output})', stage='S10')
+    views = json.loads((work / 'views.json').read_text())
+    world_to_aligned = np.asarray(views['world_to_aligned'], float)
+    to_world = np.linalg.inv(world_to_aligned)
+    vertices, faces, colours = read_mesh(canonical)
+    posed, notes = {}, {}
+    for name, file in POSE_FILES:
+        path = output / file
+        if not path.is_file():
+            notes[name] = 'missing'
+            continue
+        try:
+            world, _, _ = read_mesh(path, to_world)
+        except Exception as error:                       # noqa: BLE001 - a broken pose file only loses that pose
+            notes[name] = f'unreadable: {type(error).__name__}: {error}'
+            print(f'S10: {file} {notes[name]}', file=sys.stderr, flush=True)
+            continue
+        if len(world) != len(vertices):
+            notes[name] = f'dropped: {len(world)} vertices against {len(vertices)} in result.glb'
+            print(f'S10: {file} {notes[name]}', file=sys.stderr, flush=True)
+            continue
+        posed[name] = world
+        notes[name] = 'read'
+    # non-finite vertices go, with the faces that use them and the vertices nothing uses any more
+    finite = np.isfinite(vertices).all(1)
+    faces = faces[finite[faces].all(1)] if len(faces) else faces
+    vertices, faces, colours, index = _compact(vertices, faces, colours)
+    posed = {name: world[index] for name, world in posed.items()}
+    if len(faces) == 0 or len(vertices) < 4:
+        raise FurnitureError(RECONSTRUCTION_FAILED, f'result.glb holds no usable mesh ({len(vertices)} vertices, {len(faces)} '
+                             f'faces) in {output}', stage='S10')
+    detail = dict(result_glb=str(canonical), world_to_aligned=world_to_aligned.tolist(), posed_notes=notes,
+                  non_finite_vertices=int((~finite).sum()), vertices=int(len(vertices)), faces=int(len(faces)),
+                  run_error=row.get('error'))
+    return ForkResult(vertices=vertices, faces=faces, colours=colours, posed=posed, output_dir=output, run=row, detail=detail)
 def _compact(vertices, faces, colours):
     """Faces that use a vertex twice go, then the vertices no face uses; returns the arrays and the kept vertex
     indices (for the posed copies)."""
@@ -1135,6 +1231,35 @@ def fork_poses(fork: ForkResult) -> dict:
         poses[name] = dict(scale=float(s), rotation=R, translation=t, rms_m=rms, used=used,
                            **({} if used else dict(why=f'RMS {rms:.4g} m over {POSE_RMS} x scale {s:.4g}')))
     return poses
+def prepare_canonical(fork: ForkResult, max_faces: int = MODEL_FACES) -> ForkResult:
+    """    triangles when it has more (open3d quadric decimation with the vertex colours, then degenerate triangles and
+    unreferenced vertices removed). max_faces 0 or None keeps every triangle (MODEL_FACES=0).
+    The posed copies of a decimated mesh are the poses applied to its new vertices, so `posed` keeps its meaning."""
+    started = time.perf_counter()
+    poses = fork_poses(fork)
+    vertices, faces, colours, index = _compact(fork.vertices, fork.faces, fork.colours)
+    posed = {name: np.asarray(world, float)[index] for name, world in fork.posed.items()}
+    before = len(faces)
+    decimated = bool(max_faces) and len(faces) > int(max_faces)
+    if decimated:
+        import open3d as o3d
+        mesh = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(vertices), o3d.utility.Vector3iVector(faces.astype(np.int32)))
+        if colours is not None:
+            mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(np.asarray(colours, float) / 255.0, 0, 1))
+        thin = mesh.simplify_quadric_decimation(int(max_faces))
+        thin.remove_degenerate_triangles()
+        thin.remove_unreferenced_vertices()
+        vertices, faces = np.asarray(thin.vertices, float), np.asarray(thin.triangles, np.int64)
+        colours = (np.clip(np.rint(np.asarray(thin.vertex_colors) * 255), 0, 255).astype(np.uint8)
+                   if colours is not None and thin.has_vertex_colors() else None)
+        posed = {name: pose['scale'] * vertices @ pose['rotation'].T + pose['translation'] for name, pose in poses.items() if pose.get('used')}
+    if len(faces) == 0:
+        raise FurnitureError(RECONSTRUCTION_FAILED, f'decimating {before} faces to {max_faces} left no mesh', stage='S10')
+    detail = dict(fork.detail, poses={name: plain(pose) for name, pose in poses.items()},
+                  decimation=dict(faces_before=int(before), faces_after=int(len(faces)), vertices_after=int(len(vertices)),
+                                  budget=int(max_faces) if max_faces else None, decimated=decimated,
+                                  seconds=round(time.perf_counter() - started, 3)))
+    return ForkResult(vertices=vertices, faces=faces, colours=colours, posed=posed, output_dir=fork.output_dir, run=fork.run, detail=detail)
 def typed_size(measured):
     """measuredDimensions as (width, height, depth) in metres, or None; and 'TYPED_SIZE_IGNORED' when one was given but
     text of either, or None / '' / 'null' for none."""

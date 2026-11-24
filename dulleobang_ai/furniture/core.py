@@ -69,6 +69,16 @@ class FurnitureError(Exception):
     def to_json(self) -> dict:
         """error.json: {code, message, detail, stage, retryable}."""
         return dict(code=self.code, message=self.message, detail=self.detail, stage=self.stage, retryable=self.retryable)
+def failure(error: BaseException, stage: str | None = None) -> tuple[int, dict]:
+    """The exit code and error.json content for anything a stage raised: a FurnitureError as it is (its stage, else
+    `stage`), any other exception as INTERNAL_ERROR with the generic message and the exception in the detail."""
+    if isinstance(error, FurnitureError):
+        record = error.to_json()
+        if record['stage'] is None:
+            record['stage'] = stage
+        return error.exit_code, record
+    return EXIT_INTERNAL, dict(code=INTERNAL_ERROR, message=INTERNAL_ERROR_MESSAGE, detail=f'{type(error).__name__}: {error}',
+                               stage=stage, retryable=True)
 def ordered_warnings(codes, limit: int = WARNING_LIMIT) -> list[str]:
     """Warning codes for furniture.json: each once, most important first (WARNINGS order; codes not listed there come
     after, in the order first given), at most `limit`. A code that is not UPPER_SNAKE or is longer than 120
@@ -168,6 +178,15 @@ def turn_image(img, t):
 def unturn_image(img, t):
     """Undo turn_image(img, t)."""
     return np.ascontiguousarray(np.rot90(img, t))
+def turn_camera(K, C_cv, width, height, turns):
+    """Intrinsics, camera-to-world pose and size of a camera whose image was turned `turns` quarters clockwise.
+    C_cv is the OpenCV camera-to-world. The same turn as scene.turn_camera."""
+    k, pose = K.copy(), C_cv.copy()
+    for _ in range(turns):
+        k = np.array([[k[1, 1], 0, height - 1 - k[1, 2]], [0, k[0, 0], k[0, 2]], [0, 0, 1.0]])
+        pose[:3, :3] = pose[:3, :3] @ TURN.T
+        width, height = height, width
+    return k, pose, width, height
 def R_y(psi):
     """Rotation by psi radians about +y: [[c, 0, s], [0, 1, 0], [-s, 0, c]]."""
     c, s = np.cos(psi), np.sin(psi)
@@ -185,6 +204,14 @@ def view_yaw_deg(position, centre):
     (FurnitureShots.swift:306). 0 is a camera on the +z side of the centre."""
     d = np.asarray(position, float) - np.asarray(centre, float)
     return np.degrees(np.arctan2(d[..., 0], d[..., 2]))
+def translate(x, y, z):
+    """4 x 4 translation."""
+    m = np.eye(4)
+    m[:3, 3] = x, y, z
+    return m
+def world_to_aligned(floor):
+    """The fork's aligned frame for furniture: the ARKit world (already y up) with the floor moved to y = 0."""
+    return translate(0.0, -float(floor), 0.0)
 def similarity(source, target):
     """Scale, rotation, translation with target = scale * source @ rotation.T + translation (Umeyama). A copy of"""
     a, b = source - source.mean(0), target - target.mean(0)
@@ -516,6 +543,19 @@ class Fit:
     def to_json(self):
         return _record_json(self, leave_out=('vertices', 'faces', 'colours'), yaw_deg=math.degrees(self.yaw),
                             vertices=_extent(self.vertices), faces=int(len(self.faces)), coloured=self.colours is not None)
+@dataclass(eq=False)
+class Calibration:
+    """S12 (calibrate.py): the scale source, the target dimensions and the error estimate."""
+    target_dims: np.ndarray | None     # (3,) the dimensions export must write (typed size in case B), None: keep the fit's
+    scale_source: str                  # 'AR_TRACKING' or 'MANUAL_REFERENCE'
+    estimated_error_m: float | None
+    warnings: list[str] = field(default_factory=list)
+    swap_front: int = 0                # 0, +1 or -1 quarter turn about +y before export
+    case: str = 'none'                 # 'A', 'B', 'C' with a typed size; calibrate.py documents its values
+    detail: dict = field(default_factory=dict)
+
+    def to_json(self):
+        return _record_json(self)
 
 
 COMMANDS = {}
