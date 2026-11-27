@@ -9,13 +9,140 @@ import argparse
 import json
 import os
 import sys
+import time
 
 from scipy.spatial import ConvexHull
+import cv2
 import numpy as np
+import torch
+import trimesh
 
 from .common import load_mesh
+from .util import write_glb_multi
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
+
+
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+def votes(capture, poses, cen, confidence=1, see_through=('mirror', 'glass')):
+    """Per face centre: (violations, supports) over every photo."""
+    bundle = SCENES / f'{capture}_960_rgbd' / 'capture'
+    rows = json.loads((bundle / 'frames.json').read_text())
+    masks = SCENES / f'{capture}_mesh/ws_scene/masks_sam3'
+    z = np.load(poses)
+    c2w, K960 = z['c2w'], z['K']
+    dev = 'cuda'
+    P = torch.from_numpy(cen).to(dev).double()
+    viol = torch.zeros(len(cen), dtype=torch.int32, device=dev)
+    supp = torch.zeros_like(viol)
+    for i, row in enumerate(rows):
+        d = cv2.imread(str(bundle / row['depth']), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+        cf = cv2.imread(str(bundle / row['confidence']), cv2.IMREAD_UNCHANGED)
+        d[(cf < confidence) | (d < 0.2) | (d > 6)] = 0
+        for st in see_through:
+            m = cv2.imread(str(masks / st / f'{i:04d}.png'), 0)
+            if m is not None:
+                d[cv2.resize(m, (d.shape[1], d.shape[0]), interpolation=cv2.INTER_NEAREST) > 127] = 0
+        near = cv2.erode(np.where(d > 0, d, np.inf).astype(np.float32), np.ones((5, 5), np.uint8))
+        near[~np.isfinite(near)] = 0
+        valid5 = cv2.erode((d > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0     # a full 5x5 of returns
+        s = d.shape[1] / 960.0
+        w2c = torch.from_numpy(np.linalg.inv(c2w[i])).to(dev)
+        X = P @ w2c[:3, :3].T + w2c[:3, 3]
+        zc = X[:, 2]
+        ok = zc > 0.25
+        u = (K960[i][0, 0] * X[:, 0] / zc + K960[i][0, 2] + 0.5) * s - 0.5
+        v = (K960[i][1, 1] * X[:, 1] / zc + K960[i][1, 2] + 0.5) * s - 0.5
+        ui, vi = u.round().long(), v.round().long()
+        ok &= (ui >= 0) & (ui < d.shape[1]) & (vi >= 0) & (vi < d.shape[0])
+        idx = torch.nonzero(ok).squeeze(1)
+        ui, vi, zz = ui[idx], vi[idx], zc[idx]
+        nt = torch.from_numpy(near).to(dev)[vi, ui].double()
+        dt = torch.from_numpy(d).to(dev)[vi, ui].double()
+        vt = torch.from_numpy(valid5).to(dev)[vi, ui]
+        tol = 0.05 + 0.03 * nt
+        viol[idx] += (vt & (zz < nt - tol)).int()
+        supp[idx] += ((dt > 0) & ((zz - dt).abs() < 0.05 + 0.03 * dt)).int()
+    return viol.cpu().numpy(), supp.cpu().numpy()
+def main_glb_carve():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--glb', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--poses', default=None)
+    ap.add_argument('--min-viol', type=int, default=3)
+    ap.add_argument('--ratio', type=float, default=2.0)
+    a = ap.parse_args()
+    t0 = time.time()
+    W = WEB / a.capture
+    poses = a.poses or str(SCENES / f'{a.capture}_960_rgbd/refine/refined_drop.npz')
+    v, f, uv, piece, texs = load_mesh(W / a.glb)
+    cen = v[f].mean(1)
+    viol, supp = votes(a.capture, poses, cen)
+    drop = (viol >= a.min_viol) & (viol > a.ratio * supp)
+    ar = np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1) / 2
+    keep = ~drop
+    parts = []
+    for k, tex in enumerate(texs):
+        sel = keep & (piece == k)
+        if not sel.any():
+            continue
+        used, inv = np.unique(f[sel], return_inverse=True)
+        ok, png = cv2.imencode('.png', cv2.cvtColor((np.clip(tex, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        parts.append((v[used], inv.reshape(-1, 3), uv[used], png.tobytes()))
+    write_glb_multi(W / a.out, parts)
+    np.save(W / (Path(a.out).stem + '_carved_faces.npy'), cen[drop].astype(np.float32))
+    print(f'{int(drop.sum()):,} of {len(f):,} faces ({ar[drop].sum():.2f} m2) seen through by the LiDAR, dropped -> {a.out}  {time.time() - t0:.0f}s')
+
+
+SCENES = Path(ART + '/scenes')
+WEB = Path(ART + '/web/pointmesh')
+def main_glb_floating():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--glb', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--area', type=float, default=0.15)
+    ap.add_argument('--tiny', type=float, default=0.01)
+    ap.add_argument('--touch', type=float, default=0.05)
+    a = ap.parse_args()
+    W = WEB / a.capture
+    v, f, uv, piece, texs = load_mesh(W / a.glb)
+    key = np.round(v / 0.001).astype(np.int64)
+    _, weld = np.unique(key, axis=0, return_inverse=True)
+    weld = weld.ravel()
+    fw = weld[f]
+    m = trimesh.Trimesh(np.zeros((weld.max() + 1, 3)), fw, process=False)
+    lab = trimesh.graph.connected_component_labels(m.face_adjacency, node_count=len(f))
+    ar = np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1) / 2
+    comp_area = np.bincount(lab, weights=ar)
+    # touching the room: within --touch of the floor, ceiling or a RoomPlan wall plane
+    floor, ceil = np.percentile(v[:, 2], 1), np.percentile(v[:, 2], 99)
+    near = (np.abs(v[:, 2] - floor) < a.touch) | (np.abs(v[:, 2] - ceil) < a.touch)
+    src = Path(json.loads((SCENES / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    rp = json.loads((src / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    vh = np.c_[v, np.ones(len(v))]
+    for w in rp['walls']:
+        Ti = np.linalg.inv(A @ np.array(w['transform']).reshape(4, 4).T); hh = np.array(w['dimensions']) / 2
+        loc = vh @ Ti.T
+        near |= (np.abs(loc[:, 2]) < a.touch) & (np.abs(loc[:, 0]) < hh[0] + 0.1)
+    fnear = near[f].any(1)
+    comp_touch = np.bincount(lab, weights=fnear.astype(float)) > 0
+    drop_c = (comp_area < a.tiny) | ((comp_area < a.area) & ~comp_touch)
+    drop = drop_c[lab]
+    keep = ~drop
+    parts = []
+    for k, tex in enumerate(texs):
+        sel = keep & (piece == k)
+        if not sel.any():
+            continue
+        used, inv = np.unique(f[sel], return_inverse=True)
+        ok, png = cv2.imencode('.png', cv2.cvtColor((np.clip(tex, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        parts.append((v[used], inv.reshape(-1, 3), uv[used], png.tobytes()))
+    write_glb_multi(W / a.out, parts)
+    print(f'{int(drop_c.sum()):,} floating pieces, {int(drop.sum()):,} faces ({ar[drop].sum():.2f} m2) dropped -> {a.out}')
 
 
 WEB = Path(ART + '/web/pointmesh')
@@ -130,7 +257,7 @@ def main_collision_export():
         print(f"  {p['id']:16s} {'movable ' if p['movable'] else 'built-in'} size {p['obb']['size']} yaw {p['obb']['yaw_deg']}")
 
 
-COMMANDS = {'collision_export': main_collision_export}
+COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'collision_export': main_collision_export}
 
 
 def main():
