@@ -11,6 +11,8 @@ import os
 import sys
 import time
 
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull
 import cv2
 import numpy as np
@@ -18,6 +20,7 @@ import torch
 import trimesh
 
 from .common import load_mesh
+from .shell import clutter_faces
 from .util import write_glb_multi
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
@@ -145,6 +148,262 @@ def main_glb_floating():
     print(f'{int(drop_c.sum()):,} floating pieces, {int(drop.sum()):,} faces ({ar[drop].sum():.2f} m2) dropped -> {a.out}')
 
 
+HERE = Path(__file__).resolve().parent
+WEB = Path(ART + '/web/pointmesh')
+SCENES = Path(ART + '/scenes')
+def face_colour(v, f, uv, piece, texs, sel):
+    out = np.zeros((len(sel), 3))
+    for k, tex in enumerate(texs):
+        s = sel[piece[sel] == k]
+        if not len(s):
+            continue
+        t = uv[f[s]].mean(1)
+        x = np.clip((t[:, 0] * tex.shape[1]).astype(int), 0, tex.shape[1] - 1); y = np.clip((t[:, 1] * tex.shape[0]).astype(int), 0, tex.shape[0] - 1)
+        out[np.isin(sel, s)] = tex[y, x]
+    return out
+def split_plane(v, uv, f, piece, n, d, sel):
+    """Triangles of sel that the plane n.x + d = 0 crosses are cut along it (uv interpolated): an opening cleared face
+    by face then has a straight edge instead of the mesh's saw teeth."""
+    s = v.astype(np.float64) @ n + d
+    sf = s[f]; pos = sf > 0
+    cross = sel & pos.any(1) & ~pos.all(1) & (np.abs(sf).min(1) >= 0)
+    idx = np.flatnonzero(cross)
+    if not len(idx):
+        return v, uv, f, piece, sel
+    P = pos[idx]
+    lone = np.where(P.sum(1) == 1, np.argmax(P, 1), np.argmin(P, 1))           # the vertex alone on its side
+    r = np.arange(len(idx))
+    a = f[idx, lone]; b = f[idx, (lone + 1) % 3]; c = f[idx, (lone + 2) % 3]
+    def cut(i, j):
+        t = (s[i] / (s[i] - s[j]))[:, None]
+        return v[i] + t * (v[j] - v[i]), uv[i] + t * (uv[j] - uv[i])
+    pab, uab = cut(a, b); pac, uac = cut(a, c)
+    nv = len(v); m = len(idx)
+    iab = nv + r; iac = nv + m + r
+    v2 = np.concatenate([v, pab.astype(v.dtype), pac.astype(v.dtype)]); uv2 = np.concatenate([uv, uab.astype(uv.dtype), uac.astype(uv.dtype)])
+    newf = np.concatenate([np.stack([a, iab, iac], 1), np.stack([iab, b, c], 1), np.stack([iab, c, iac], 1)])
+    keep = ~cross
+    f2 = np.concatenate([f[keep], newf]); pc2 = np.concatenate([piece[keep], np.tile(piece[idx], 3)])
+    sel2 = np.concatenate([sel[keep], np.ones(3 * m, bool)])
+    return v2, uv2, f2, pc2, sel2
+def main_door_frames():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--glb', required=True)
+    ap.add_argument('--doors', required=True)
+    ap.add_argument('--depth', type=float, default=0.30, help='m through the wall the opening is cleared')
+    ap.add_argument('--jamb', type=float, default=0.12, help='m: jamb depth (the wall\'s thickness)')
+    ap.add_argument('--frame', type=float, default=0.05, help='m: jamb / head face width seen from the room')
+    ap.add_argument('--openings', default='', help='RoomPlan openings cleared and framed like doors (a fixed glass panel '
+                    'beside a sliding door: LiDAR leaves shards there)')
+    ap.add_argument('--windows', default='', help='window indices that get reveals: the niche from the wall plane back to the '
+                    'glass (its depth measured on the scan behind the opening), in the wall colour round it')
+    ap.add_argument('--painted', type=int, default=0, help='1: painted jambs / head / threshold slab (old); 0: the scan\'s own '
+                    'frame kept with its photo texture, only what stands inside the opening (inset --inset) cleared')
+    ap.add_argument('--inset', type=float, default=0.05)
+    ap.add_argument('--threshold', type=int, default=1, help='0: no painted threshold slab (the scanned / rule floor shows)')
+    ap.add_argument('--out', required=True)
+    a = ap.parse_args()
+    W = WEB / a.capture
+    v, f, uv, piece, texs = load_mesh(W / a.glb)
+    src = Path(json.loads((SCENES / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    rp = json.loads((src / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    floor = float(np.percentile(v[:, 2], 1))
+    NV, NF, NC = [], [], []
+    items = [('door', int(t)) for t in a.doors.split(',') if t] + [('opening', int(t)) for t in a.openings.split(',') if t]
+    if not a.painted:                                             # cut the mesh along each opening's clearing edges first
+        nf0 = len(f)
+        for kind, di in items:
+            d = rp['doors' if kind == 'door' else 'openings'][di]
+            Ti = np.linalg.inv(A @ np.array(d['transform']).reshape(4, 4).T); hw, hh = np.array(d['dimensions'][:2]) / 2
+            for ax, off in ((0, hw - a.inset), (0, -(hw - a.inset)), (1, hh - a.inset)):
+                cen = v[f].mean(1); loc = cen @ Ti[:3, :3].T + Ti[:3, 3]
+                near = (np.abs(loc[:, 0]) < hw + 0.3) & (np.abs(loc[:, 1]) < hh + 0.3) & (np.abs(loc[:, 2]) < a.depth + 0.05)
+                v, uv, f, piece, _ = split_plane(v, uv, f, piece, Ti[ax, :3].astype(np.float64), float(Ti[ax, 3]) - off, near)
+        print(f'openings cut along their edges: {nf0:,} -> {len(f):,} faces', flush=True)
+    cen = v[f].mean(1)
+    drop = np.zeros(len(f), bool)
+    for kind, di in items:
+        d = rp['doors' if kind == 'door' else 'openings'][di]
+        M = A @ np.array(d['transform']).reshape(4, 4).T; Ti = np.linalg.inv(M)
+        hw, hh = np.array(d['dimensions'][:2]) / 2
+        loc = cen @ Ti[:3, :3].T + Ti[:3, 3]
+        if a.painted:
+            inside = (np.abs(loc[:, 0]) < hw + 0.02) & (np.abs(loc[:, 1]) < hh + 0.02) & (np.abs(loc[:, 2]) < a.depth) & (cen[:, 2] > floor + 0.02)
+        else:                                                      # the opening's inside only: the frame stays as scanned
+            inside = (np.abs(loc[:, 0]) < hw - a.inset) & (np.abs(loc[:, 1]) < hh - a.inset) & (np.abs(loc[:, 2]) < a.depth) & (cen[:, 2] > floor + 0.03)
+            drop |= inside
+            print(f'{kind} {di}: {int(inside.sum()):,} faces inside the opening cleared, frame kept as scanned', flush=True)
+            continue
+        ring = (np.abs(loc[:, 2]) < a.depth) & (cen[:, 2] > floor + 0.05) & (
+            ((np.abs(np.abs(loc[:, 0]) - hw) < 0.04) & (np.abs(loc[:, 1]) < hh)) | ((np.abs(loc[:, 1] - hh) < 0.04) & (np.abs(loc[:, 0]) < hw)))
+        cols = face_colour(v, f, uv, piece, texs, np.flatnonzero(ring))
+        lum = cols.mean(1) if len(cols) else np.array([0.3])
+        col = np.median(cols[lum < np.percentile(lum, 50)], 0) if len(cols) > 20 else np.array([0.29, 0.31, 0.34])
+        drop |= inside
+        # jambs and head: boxes of --frame x --depth*2 along the opening's edges (door frame local: x across, y up, z out)
+        t, dz = a.frame, a.jamb * 0.5
+        y0 = (floor - M[2, 3]) if abs(M[2, 1]) > 0.9 else -hh                 # down to the floor
+        boxes = [((-hw - t, -hw), (y0, hh + t)), ((hw, hw + t), (y0, hh + t)), ((-hw - t, hw + t), (hh, hh + t))]
+        for (x0, x1), (ya, yb) in boxes:
+            corners = np.array([[x, y, z] for x in (x0, x1) for y in (ya, yb) for z in (-dz, dz)])
+            P = corners @ M[:3, :3].T + M[:3, 3]
+            base = sum(len(x) for x in NV)
+            quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+            NV.append(P); NC.append(np.repeat(col[None], 8, 0))
+            NF.append(np.array([[base + q[0], base + q[1], base + q[2]] for q in quads] + [[base + q[0], base + q[2], base + q[3]] for q in quads]))
+        # the threshold: a floor slab through the opening (the step or the floor the clearing took), floor coloured
+        if not a.threshold:
+            print(f'{kind} {di}: {int(inside.sum()):,} scan faces cleared, frame colour {np.round(col * 255).astype(int)}, no threshold slab', flush=True)
+            continue
+        thr = (np.abs(loc[:, 0]) < hw + 0.3) & (np.abs(loc[:, 2]) < 0.6) & (np.abs(cen[:, 2] - floor) < 0.06) & ~inside
+        tc = face_colour(v, f, uv, piece, texs, np.flatnonzero(thr))
+        fcol = np.median(tc, 0) if len(tc) > 20 else np.array([0.75, 0.72, 0.66])
+        zt = float(np.median(cen[thr, 2])) if thr.sum() > 20 else floor
+        Q = np.array([[-hw, 0, -a.depth], [hw, 0, -a.depth], [hw, 0, a.depth], [-hw, 0, a.depth]], float)
+        P = Q[:, [0, 2]] @ np.stack([M[:3, 0], M[:3, 2]])                    # across and through, in the floor
+        P = P + M[:3, 3]; P[:, 2] = zt + 0.002
+        base = sum(len(x) for x in NV)
+        NV.append(np.concatenate([P, P])); NC.append(np.repeat(fcol[None], 8, 0))
+        NF.append(np.array([[base, base + 1, base + 2], [base, base + 2, base + 3], [base, base + 2, base + 1], [base, base + 3, base + 2]]))
+        print(f'{kind} {di}: {int(inside.sum()):,} scan faces cleared, frame colour {np.round(col * 255).astype(int)}, threshold at {zt:+.3f}', flush=True)
+    for wi in [int(t) for t in a.windows.split(',')] if a.windows else []:
+        d = rp['windows'][wi]
+        M = A @ np.array(d['transform']).reshape(4, 4).T; Ti = np.linalg.inv(M)
+        hw, hh = np.array(d['dimensions'][:2]) / 2
+        loc = cen @ Ti[:3, :3].T + Ti[:3, 3]
+        # which side is the room: most of the mesh round the window
+        near_ = (np.abs(loc[:, 0]) < hw + 1.0) & (np.abs(loc[:, 1]) < hh + 1.0) & (np.abs(loc[:, 2]) > 0.1) & (np.abs(loc[:, 2]) < 1.5)
+        room = np.sign(np.median(loc[near_, 2])) if near_.any() else 1.0
+        behind = (np.abs(loc[:, 0]) < hw - 0.05) & (np.abs(loc[:, 1]) < hh - 0.05) & (-room * loc[:, 2] > 0.03) & (-room * loc[:, 2] < 0.8)
+        r = float(np.median(-room * loc[behind, 2])) if behind.sum() > 50 else 0.0
+        if r < 0.04:
+            print(f'window {wi}: no niche ({r * 100:.0f} cm)', flush=True)
+            continue
+        wall = (np.abs(loc[:, 2]) < 0.03) & (np.abs(loc[:, 0]) < hw + 0.25) & (np.abs(loc[:, 1]) < hh + 0.25) &\
+            ~((np.abs(loc[:, 0]) < hw + 0.02) & (np.abs(loc[:, 1]) < hh + 0.02))
+        cols = face_colour(v, f, uv, piece, texs, np.flatnonzero(wall))
+        col = np.median(cols, 0) if len(cols) > 20 else np.array([0.85, 0.84, 0.82])
+        z0, z1 = 0.0, -room * r
+        sides = [((-hw, -hw), (-hh, hh)), ((hw, hw), (-hh, hh)), ((-hw, hw), (hh, hh)), ((-hw, hw), (-hh, -hh))]
+        for (x0, x1), (ya, yb) in sides:
+            if x0 == x1:
+                Q = np.array([[x0, ya, z0], [x0, yb, z0], [x0, yb, z1], [x0, ya, z1]])
+            else:
+                Q = np.array([[x0, ya, z0], [x1, ya, z0], [x1, ya, z1], [x0, ya, z1]])
+            P = Q @ M[:3, :3].T + M[:3, 3]
+            base = sum(len(x) for x in NV)
+            NV.append(np.concatenate([P, P[:4]])); NC.append(np.repeat(col[None], 8, 0))   # 8 verts per block (colour swatch)
+            NF.append(np.array([[base, base + 1, base + 2], [base, base + 2, base + 3], [base, base + 2, base + 1], [base, base + 3, base + 2]]))
+        print(f'window {wi}: niche {r * 100:.0f} cm deep, reveals in {np.round(col * 255).astype(int)}', flush=True)
+    keep = ~drop
+    parts = []
+    for k, tex in enumerate(texs):
+        sel = keep & (piece == k)
+        if not sel.any():
+            continue
+        used, inv = np.unique(f[sel], return_inverse=True)
+        ok, png = cv2.imencode('.png', cv2.cvtColor((np.clip(tex, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        parts.append((v[used], inv.reshape(-1, 3), uv[used], png.tobytes()))
+    if NV:                                                                  # one small texture per frame colour
+        V = np.concatenate(NV).astype(np.float32); F_ = np.concatenate(NF); C = np.concatenate(NC)
+        sw = np.zeros((4, 4 * len(NV), 3), np.float32)
+        UV = np.zeros((len(V), 2), np.float32)
+        for j in range(len(NV)):
+            sw[:, 4 * j:4 * j + 4] = C[8 * j]
+            UV[8 * j:8 * j + 8] = [(4 * j + 2) / sw.shape[1], 0.5]
+        ok, png = cv2.imencode('.png', cv2.cvtColor((sw * 255).astype(np.uint8), cv2.COLOR_RGB2BGR))
+        parts.append((V, F_, UV, png.tobytes()))
+    write_glb_multi(W / a.out, parts)
+    print(f'{int(drop.sum()):,} faces out of the doorways -> {a.out}')
+
+
+HERE = Path(__file__).resolve().parent
+WEB = Path(ART + '/web/pointmesh')
+SCENES = Path(ART + '/scenes')
+def main_room_debris():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True)
+    ap.add_argument('--glb', required=True)
+    ap.add_argument('--low', type=float, default=0.5)
+    ap.add_argument('--area', type=float, default=0.5)
+    ap.add_argument('--clutter', default='clutter,things')
+    ap.add_argument('--float-area', type=float, default=0.3)
+    ap.add_argument('--out', required=True)
+    a = ap.parse_args()
+    W = WEB / a.capture
+    v, f, uv, piece, texs = load_mesh(W / a.glb)
+    cen = v[f].mean(1)
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]); ar = np.linalg.norm(fn, axis=1) / 2
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    zs = cen[:, 2]; hz = np.abs(fn[:, 2]) > 0.9
+    zf = float(np.median(zs[hz & (zs < np.percentile(zs, 10))]))
+    zc = float(np.median(zs[hz & (zs > np.percentile(zs, 90))]))
+    src = Path(json.loads((SCENES / f'{a.capture}_960_rgbd/scene.json').read_text())['source'])
+    rp = json.loads((src / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    ch = np.c_[cen, np.ones(len(cen))]
+    planar = (hz & ((np.abs(zs - zf) < 0.02) | (np.abs(zs - zc) < 0.03)))
+    near_wall = np.zeros(len(f), bool)
+    for w in rp['walls']:
+        Ti = np.linalg.inv(A @ np.array(w['transform']).reshape(4, 4).T); hh = np.array(w['dimensions']) / 2
+        loc = ch @ Ti.T
+        near_wall |= (np.abs(loc[:, 2]) < 0.03) & (np.abs(loc[:, 0]) < hh[0] + 0.05)
+    watch = np.zeros(len(f), bool)
+    for o in rp.get('windows', []) + rp.get('doors', []):
+        Ti = np.linalg.inv(A @ np.array(o['transform']).reshape(4, 4).T); hh = np.array(o['dimensions'][:2]) / 2
+        loc = (ch @ Ti.T)[:, :3]
+        watch |= (np.abs(loc[:, 0]) < hh[0] + 0.12) & (np.abs(loc[:, 1]) < hh[1] + 0.12) & (np.abs(loc[:, 2]) < 0.5)
+    other = ~planar & ~near_wall & ~watch
+    # (a) loose bits low over the floor
+    idx = np.flatnonzero(other & (zs < zf + a.low) & (zs > zf + 0.005))
+    drop = np.zeros(len(f), bool)
+    if len(idx):
+        key = np.round(v / 1e-4).astype(np.int64)
+        _, wv = np.unique(key, axis=0, return_inverse=True); wv = wv.ravel()
+        r = np.repeat(np.arange(len(idx)), 3)
+        g = coo_matrix((np.ones(len(r)), (r, wv[f[idx]].ravel())), shape=(len(idx), wv.max() + 1)).tocsr()
+        nl, lab = connected_components(g @ g.T, directed=False)
+        small = np.bincount(lab, ar[idx], nl) < a.area
+        drop[idx[small[lab]]] = True
+    print(f'(a) {int(drop.sum()):,} faces of loose bits on the floor', flush=True)
+    # (c) small parts floating anywhere: touching neither floor, walls nor ceiling (a shower screen's shards)
+    idx = np.flatnonzero(other & ~drop)
+    if len(idx):
+        key = np.round(v / 1e-4).astype(np.int64)
+        _, wv = np.unique(key, axis=0, return_inverse=True); wv = wv.ravel()
+        allidx = np.flatnonzero(~drop)
+        r = np.repeat(np.arange(len(allidx)), 3)
+        g = coo_matrix((np.ones(len(r)), (r, wv[f[allidx]].ravel())), shape=(len(allidx), wv.max() + 1)).tocsr()
+        nl, lab = connected_components(g @ g.T, directed=False)
+        anchored = np.bincount(lab, (planar | near_wall | watch)[allidx].astype(float), nl) > 0
+        area_ = np.bincount(lab, ar[allidx], nl)
+        fl = allidx[(~anchored[lab]) & (area_[lab] < a.float_area)]
+        drop[fl] = True
+        print(f'(c) {len(fl):,} faces of small parts floating free', flush=True)
+    # (b) clutter masks on what is off the planes
+    if a.clutter:
+        fh = zs - zf
+        fw = np.where(near_wall, 0.0, 1.0)
+        in_open = np.zeros(len(v), bool)
+        cl = clutter_faces(a.capture, v.astype(np.float64), f, a.clutter.split(','), fh, fw, in_open, rp, A)
+        cl &= other
+        drop |= cl
+        print(f'(b) {int(cl.sum()):,} faces the clutter masks claim', flush=True)
+    keep = ~drop
+    parts = []
+    for k, tex in enumerate(texs):
+        sel = keep & (piece == k)
+        if not sel.any():
+            continue
+        used, inv = np.unique(f[sel], return_inverse=True)
+        ok, png = cv2.imencode('.png', cv2.cvtColor((np.clip(tex, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        parts.append((v[used], inv.reshape(-1, 3), uv[used], png.tobytes()))
+    write_glb_multi(W / a.out, parts)
+    print(f'{int(drop.sum()):,} faces out ({ar[drop].sum():.2f} m2) -> {a.out}')
+
+
 WEB = Path(ART + '/web/pointmesh')
 SCENES = Path(ART + '/scenes')
 BUILT_IN = {'sink', 'toilet', 'washerDryer', 'stove', 'oven', 'dishwasher', 'bathtub', 'fireplace'}
@@ -257,7 +516,7 @@ def main_collision_export():
         print(f"  {p['id']:16s} {'movable ' if p['movable'] else 'built-in'} size {p['obb']['size']} yaw {p['obb']['yaw_deg']}")
 
 
-COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'collision_export': main_collision_export}
+COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'collision_export': main_collision_export}
 
 
 def main():
