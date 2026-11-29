@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from .scene import CLUTTER, FLAT_TOP, OPENGL, Capture, back_project
+from .util import write_glb_multi
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -110,6 +111,123 @@ def main_fixture_seg():
             scores.append(float(o.iou_scores[0, j].flatten()[0]))
     np.savez_compressed(bundle / 'fixtures/gdino_masks.npz', mask=np.array(masks), score=np.array(scores))
     print(f'{len(masks)} outlines, IoU score median {np.median(scores):.2f}')
+
+
+def main_bar_lines():
+    ap = argparse.ArgumentParser(); ap.add_argument('out_json'); ap.add_argument('out_glb'); ap.add_argument('--box', required=True)
+    ap.add_argument('--words', default='towel bar,towel rail,shower bar,metal pipe'); ap.add_argument('--r', type=float, default=0.011)
+    ap.add_argument('--capture', required=True); ap.add_argument('--max', type=int, default=3)
+    ap.add_argument('--step', type=int, default=1, help='every n-th photo taken inside the box')
+    ap.add_argument('--measured', type=int, default=0, help='1: each bar its own thickness (mask width x distance, median) and colour '
+                    '(the masks\' median photo colour) instead of --r and chrome grey: rails, pipes, conduits')
+    ap.add_argument('--min-views', type=int, default=4); a = ap.parse_args()
+    B = f'{ART}/scenes/{a.capture}_960_rgbd/'; rows = json.load(open(B + 'capture/frames.json'))
+    z = np.load(B + 'refine/refined_drop.npz'); c2w, K = z['c2w'], z['K']
+    bx = [float(t) for t in a.box.split(',')]
+    inb = lambda p: bx[0] < p[0] < bx[1] and bx[2] < p[1] < bx[3]
+    frames = [i for i in range(len(rows)) if inb(c2w[i][:3, 3])][::a.step]
+    print(f'{len(frames)} photos taken inside the box', flush=True)
+    model = Sam3Model.from_pretrained('facebook/sam3').to('cuda', dtype=torch.bfloat16).eval(); proc = Sam3Processor.from_pretrained('facebook/sam3')
+    planes = []                                                              # (normal, d, frame, endpoints rays)
+    for i in frames:
+        img = Image.open(B + 'capture/' + rows[i]['rgb']).convert('RGB'); W, H = img.size; s = W / 960.0
+        fx, fy, cx, cy = K[i][0, 0] * s, K[i][1, 1] * s, (K[i][0, 2] + .5) * s - .5, (K[i][1, 2] + .5) * s - .5
+        C = c2w[i][:3, 3]; Rw = c2w[i][:3, :3]
+        for wd in a.words.split(','):
+            with torch.inference_mode():
+                inp = proc(images=img, text=wd, return_tensors='pt').to('cuda')
+                o = model(**{k_: (v_.to(torch.bfloat16) if v_.dtype == torch.float32 else v_) for k_, v_ in inp.items()})
+                res = proc.post_process_instance_segmentation(o, threshold=0.4, mask_threshold=0.5, target_sizes=[(H, W)])[0]
+            for m in res['masks'].bool().cpu().numpy():
+                ys, xs = np.nonzero(m)
+                if len(xs) < 150:
+                    continue
+                P = np.stack([xs, ys], 1).astype(np.float64); mu = P.mean(0); U, S_, Vt = np.linalg.svd(P - mu, full_matrices=False)
+                d0 = Vt[0]; proj = (P - mu) @ d0; L = np.percentile(proj, 98) - np.percentile(proj, 2)
+                wdt = 4 * S_[1] / np.sqrt(len(P))
+                if L < 80 * s or L / max(wdt, 1) < 6:
+                    continue
+                e = [mu + d0 * np.percentile(proj, 2), mu + d0 * np.percentile(proj, 98)]
+                ray = lambda p: Rw @ np.array([(p[0] - cx) / fx, (p[1] - cy) / fy, 1.0])
+                r1, r2 = ray(e[0]), ray(e[1]); n = np.cross(r1, r2); n /= np.linalg.norm(n)
+                rgb = np.median(np.asarray(img)[ys, xs], 0) if a.measured else None
+                planes.append((n, -n @ C, i, C, r1 / np.linalg.norm(r1), r2 / np.linalg.norm(r2), wd, wdt / fx, rgb))
+    print(f'{len(planes)} bar observations', flush=True)
+    rng = np.random.default_rng(0); segs = []; used = np.zeros(len(planes), bool)
+    N = np.array([p[0] for p in planes]); D = np.array([p[1] for p in planes])
+    for _ in range(a.max):
+        best = (0, None)
+        idx = np.flatnonzero(~used)
+        if len(idx) < 3:
+            break
+        for _ in range(4000):
+            i, j = rng.choice(idx, 2, replace=False)
+            if planes[i][2] == planes[j][2] or abs(N[i] @ N[j]) > 0.97:
+                continue
+            dv = np.cross(N[i], N[j]); dv /= np.linalg.norm(dv)
+            A_ = np.stack([N[i], N[j], dv]); p0 = np.linalg.solve(A_, [-D[i], -D[j], 0])
+            if not (bx[0] < p0[0] < bx[1] and bx[2] < p0[1] < bx[3] and bx[4] < p0[2] < bx[5]) and abs(dv[2]) < 0.9:
+                # a horizontal bar: its closest point to the box centre must be inside
+                ctr = np.array([(bx[0] + bx[1]) / 2, (bx[2] + bx[3]) / 2, (bx[4] + bx[5]) / 2]); p0 = p0 + dv * ((ctr - p0) @ dv)
+                if not (bx[0] < p0[0] < bx[1] and bx[2] < p0[1] < bx[3] and bx[4] < p0[2] < bx[5]):
+                    continue
+            if min(abs(dv[2]), np.hypot(dv[0], dv[1])) > 0.17:              # a bar is level or plumb
+                continue
+            q1, q2 = p0 - dv * 0.3, p0 + dv * 0.3
+            inl = ~used & (np.abs(N @ q1 + D) < 0.015) & (np.abs(N @ q2 + D) < 0.015)
+            nv = len(set(planes[k][2] for k in np.flatnonzero(inl)))
+            if nv > best[0]:
+                best = (nv, (p0, dv, inl))
+        if best[0] < a.min_views:
+            break
+        p0, dv, inl = best[1]
+        ii = np.flatnonzero(inl); An = N[ii]; Dn = D[ii]                    # refine: least squares line in the planes
+        for _ in range(3):
+            M = np.c_[An, np.zeros(len(ii))]; p0 = np.linalg.lstsq(np.vstack([An, dv[None]]), np.r_[-Dn, dv @ p0], rcond=None)[0]
+            _, _, Vt = np.linalg.svd(An); dv = Vt[-1] if Vt[-1] @ dv > 0 else -Vt[-1]
+        ts = []
+        for k in ii:                                                       # the end rays' closest points on the line
+            _, _, _, Cc, r1, r2, _, _, _ = planes[k]
+            for r in (r1, r2):
+                w0 = Cc - p0; b_ = r @ dv; den = 1 - b_ * b_
+                if den > 1e-6:
+                    ts.append(((w0 @ dv) - b_ * (w0 @ r)) / den)
+        t0, t1 = np.percentile(ts, [3, 97])
+        seg = dict(a=(p0 + dv * t0).round(4).tolist(), b=(p0 + dv * t1).round(4).tolist(), views=best[0], obs=int(len(ii)),
+                   words=sorted(set(planes[k][6] for k in ii)))
+        if a.measured:                                                     # thickness: the mask's width (radians) x the camera's
+            dist = [np.linalg.norm(np.cross(planes[k][3] - p0, dv)) for k in ii]   # distance to the line; colour: the masks' median
+            seg['r'] = round(float(np.clip(np.median([planes[k][7] * d_ for k, d_ in zip(ii, dist)]) / 2, 0.004, 0.2)), 4)
+            seg['rgb'] = np.round(np.median([planes[k][8] for k in ii], 0)).astype(int).tolist()
+        segs.append(seg); used |= inl
+        print(f'bar: {np.round(seg["a"], 3)} -> {np.round(seg["b"], 3)}, {t1 - t0:.2f} m, {best[0]} photos, {len(ii)} masks {seg["words"]}', flush=True)
+    json.dump(segs, open(a.out_json, 'w'), indent=1)
+    V, F = [], []
+    def tube(p, q, r, nseg=16):
+        k0 = len(V); ax = q - p; L = np.linalg.norm(ax); ax /= L
+        u = np.cross(ax, [0, 0, 1.0]); u = u if np.linalg.norm(u) > 1e-3 else np.cross(ax, [1.0, 0, 0]); u /= np.linalg.norm(u); w = np.cross(ax, u)
+        for e in (p, q):
+            for s_ in range(nseg):
+                th = 2 * np.pi * s_ / nseg; V.append(e + r * (np.cos(th) * u + np.sin(th) * w))
+        for s_ in range(nseg):
+            a0, a1 = k0 + s_, k0 + (s_ + 1) % nseg; b0, b1 = a0 + nseg, a1 + nseg
+            F.extend([[a0, b0, b1], [a0, b1, a1]])
+        c0 = len(V); V.extend([p, q])
+        for s_ in range(nseg):
+            F.append([c0, k0 + (s_ + 1) % nseg, k0 + s_]); F.append([c0 + 1, k0 + nseg + s_, k0 + nseg + (s_ + 1) % nseg])
+    parts = []
+    for sg in segs:
+        tube(np.array(sg['a']), np.array(sg['b']), sg.get('r', a.r))
+        if a.measured:                                                     # one part per bar, in its own photographed colour
+            im_ = np.zeros((8, 8, 3), np.uint8); im_[:] = sg['rgb'][::-1]; ok, buf = cv2.imencode('.jpg', im_, [cv2.IMWRITE_JPEG_QUALITY, 95])
+            parts.append((np.array(V, np.float32), np.array(F, np.int64), np.full((len(V), 2), 0.5, np.float32), buf.tobytes())); V, F = [], []
+    if parts:
+        write_glb_multi(a.out_glb, parts, mime='image/jpeg'); print('->', a.out_glb)
+    elif V:
+        img = np.full((8, 8, 3), 205, np.uint8); img[:4] = 225
+        ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        write_glb_multi(a.out_glb, [(np.array(V, np.float32), np.array(F, np.int64), np.full((len(V), 2), 0.3, np.float32), buf.tobytes())], mime='image/jpeg')
+        print('->', a.out_glb)
 
 
 PHRASES = {'chair': ['chair'], 'table': ['table', 'desk'], 'television': ['television', 'monitor'], 'sofa': ['sofa'], 'bed': ['bed'],
@@ -709,7 +827,7 @@ def main_segment_glass_sam3():
     print(f"{len(rows)} photos, glass in {sum(row['share'] > 0 for row in rows)} of them, mean share {np.mean([row['share'] for row in rows]):.3f} -> {output}")
 
 
-COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'fixture_gdino': main_fixture_gdino, 'fixture_seg': main_fixture_seg, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
+COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'fixture_gdino': main_fixture_gdino, 'fixture_seg': main_fixture_seg, 'bar_lines': main_bar_lines, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
 
 
 def main():
