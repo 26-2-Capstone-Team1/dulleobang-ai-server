@@ -19,7 +19,7 @@ import numpy as np
 import torch
 import trimesh
 
-from .common import load_mesh
+from .common import load_mesh, planes
 from .shell import clutter_faces
 from .util import write_glb_multi
 
@@ -516,7 +516,150 @@ def main_collision_export():
         print(f"  {p['id']:16s} {'movable ' if p['movable'] else 'built-in'} size {p['obb']['size']} yaw {p['obb']['yaw_deg']}")
 
 
-COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'collision_export': main_collision_export}
+def main_wall_backing():
+    C, room, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    front = {int(t) for t in sys.argv[4].split(',')} if len(sys.argv) > 4 and sys.argv[4] else set()
+    SC = Path(ART + '/scenes')
+    rp = json.loads((Path(json.loads((SC / f'{C}_960_rgbd/scene.json').read_text())['source']) / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    v, f, uv, piece, texs = load_mesh(room)
+    v64 = v.astype(np.float64); cen = v64[f].mean(1); ch = np.c_[cen, np.ones(len(cen))]
+    fn = np.cross(v64[f[:, 1]] - v64[f[:, 0]], v64[f[:, 2]] - v64[f[:, 0]]); ar = np.linalg.norm(fn, axis=1) / 2
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+    PL = planes(v64, C, ['walls'], front=front)
+    names = [q[0] for q in PL]
+    _od = os.environ.get('WB_OPEN_DOORS')
+    _open = None if _od is None else {int(x) for x in _od.split(',') if x}
+    holes_ = [(np.linalg.inv(A @ np.array(o['transform']).reshape(4, 4).T), np.array(o['dimensions'][:2]) / 2 + 0.05)
+              for key in ('doors', 'openings', 'windows') for i_, o in enumerate(rp.get(key, [])) if key != 'doors' or _open is None or i_ in _open]
+    backs = []
+    def wall_image(c0_, ax, up, n_, hw, hh, px):
+        """the room's faces on this wall's plane (within 15 cm, parallel) rendered straight on over the backing's rectangle,
+        the unseen part given the surrounding light (fill_control.smooth_fill: the one fill model draws only where furniture
+        stood; a backing is behind the room, so nothing is invented here)"""
+        import torch, nvdiffrast.torch as dr
+        from .util import smooth_fill
+        sel = np.flatnonzero((np.abs((cen - c0_) @ n_) < 0.15) & (np.abs(fn @ n_) > 0.8)
+                             & (np.abs((cen - c0_) @ ax) < hw + 0.05) & (np.abs((cen - c0_) @ up) < hh + 0.05))
+        if len(sel) < 50: return None
+        Wd, Hd = int(2 * hw / px), int(2 * hh / px)
+        if Wd * Hd > 40e6: px *= np.sqrt(Wd * Hd / 40e6); Wd, Hd = int(2 * hw / px), int(2 * hh / px)
+        dev = 'cuda'; ctx = dr.RasterizeCudaContext()
+        fs = f[sel]; vv_ = v64[np.unique(fs)]; rem = np.full(len(v64), -1); u_ = np.unique(fs); rem[u_] = np.arange(len(u_))
+        rel = v64[u_] - c0_
+        clip = np.c_[(rel @ ax) / hw, -(rel @ up) / hh, 0.5 - (rel @ n_) * 0.5, np.ones(len(u_))].astype(np.float32)
+        ft = torch.tensor(rem[fs], dtype=torch.int32, device=dev)
+        r, _ = dr.rasterize(ctx, torch.tensor(clip, device=dev)[None].contiguous(), ft, (Hd, Wd))
+        uvt = torch.tensor(uv[u_], device=dev)[None].contiguous(); uvi, _ = dr.interpolate(uvt, r, ft)
+        tri = r[0, ..., 3].long() - 1; hit = tri >= 0; pk = torch.tensor(np.asarray(piece)[sel], device=dev)[tri.clamp_min(0)]
+        col = torch.zeros(Hd, Wd, 3, device=dev)
+        t_ = None
+        for k_ in torch.unique(pk[hit]).tolist():
+            t_ = torch.tensor(np.ascontiguousarray(texs[k_][..., :3]), device=dev)[None]
+            m_ = hit & (pk == k_); col[m_] = dr.texture(t_, uvi, filter_mode='linear')[0][m_]
+        img = col.cpu().numpy(); have = hit.cpu().numpy()
+        del t_, col, r; torch.cuda.empty_cache()
+        if have.mean() < 0.05: return None
+        hole = ~have
+        if hole.any():
+            img = smooth_fill((np.clip(img, 0, 1) * 255).astype(np.uint8), hole, known=have).astype(np.float32) / 255
+        return img
+    for name, kind, n, d, e1, e2, pp in PL:
+        on = np.flatnonzero((np.abs(cen @ n + d) < 0.02) & (np.abs(fn @ n) > 0.95))
+        if not len(on):
+            continue
+        base = name.rstrip('bcdefg'); w = rp['walls'][int(base[4:])]
+        Mw = A @ np.array(w['transform']).reshape(4, 4).T; hw_, hh_ = np.array(w['dimensions'][:2]) / 2
+        sd = cen @ n + d; inw = np.abs((ch @ np.linalg.inv(Mw).T)[:, 0]) < hw_
+        a2 = [ar[(sd * g > 0.3) & (sd * g < 1.5) & inw].sum() for g in (1, -1)]
+        if name != base or any(q != name and q.rstrip('bcdefg') == base for q in names):
+            room_ = 1.0
+        elif min(a2) < 0.1 * max(a2) and max(a2) > 0.1:
+            room_ = 1.0 if a2[0] > a2[1] else -1.0
+        else:
+            continue
+        cell = 0.10; gx = (np.arange(int(np.ceil(2 * hw_ / cell))) + 0.5) * cell - hw_; gy = (np.arange(int(np.ceil(2 * hh_ / cell))) + 0.5) * cell - hh_
+        ax_ = Mw[:3, 0] - (Mw[:3, 0] @ n) * n; ax_ /= np.linalg.norm(ax_); up_ = np.array([0, 0, 1.0])
+        c0 = Mw[:3, 3] - (Mw[:3, 3] @ n + d) * n - room_ * 0.02 * n
+        P = c0 + gx[:, None, None] * ax_ + gy[None, :, None] * up_
+        free = np.ones(P.shape[:2], bool)
+        for Ti, hh2 in holes_:
+            l = P @ Ti[:3, :3].T + Ti[:3, 3]
+            free &= ~((np.abs(l[..., 0]) < hh2[0]) & (np.abs(l[..., 1]) < hh2[1]) & (np.abs(l[..., 2]) < 0.3))
+        cq = P[free]
+        if not len(cq):
+            continue
+        q = (cq[:, None] + np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])[None, :, :1] * ax_ * cell / 2
+             + np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])[None, :, 1:] * up_ * cell / 2).reshape(-1, 3).astype(np.float32)
+        k0 = 4 * np.arange(len(cq))[:, None]
+        tri_ = np.concatenate([k0 + [0, 1, 2], k0 + [0, 2, 3], k0 + [0, 2, 1], k0 + [0, 3, 2]])
+        if os.environ.get('WB_TEXTURED') == '1':
+            img = wall_image(c0 + room_ * 0.02 * n, ax_, up_, n, hw_, hh_, 0.004)
+            if img is not None:
+                loc = q - c0; uu = (loc @ ax_ + hw_) / (2 * hw_); vv = 1 - (loc @ up_ + hh_) / (2 * hh_)
+                backs.append((q, tri_, img, np.c_[uu, vv].astype(np.float32))); continue
+        backs.append((q, tri_, np.median(face_colour(v, f, uv, piece, texs, on), 0)))
+    PC = planes(v64, C, ['ceiling'])
+    if PC:
+        n_c, d_c = PC[0][2], PC[0][3]
+        onc = np.flatnonzero((np.abs(cen @ n_c + d_c) < 0.02) & (np.abs(fn @ n_c) > 0.95))
+        cells = []
+        for fl in rp.get('floors', []):
+            pc = fl.get('polygonCorners', [])
+            if len(pc) < 3:
+                continue
+            poly = (np.c_[np.array(pc, float), np.ones(len(pc))] @ (A @ np.array(fl['transform']).reshape(4, 4).T).T)[:, :2]
+            P32 = poly.astype(np.float32).reshape(-1, 1, 2)
+            gx = np.arange(poly[:, 0].min() - 0.35, poly[:, 0].max() + 0.35, 0.10); gy = np.arange(poly[:, 1].min() - 0.35, poly[:, 1].max() + 0.35, 0.10)
+            cells += [(x, y) for x in gx for y in gy if cv2.pointPolygonTest(P32, (float(x), float(y)), True) > -0.30]
+        if cells and len(onc):
+            cxy = np.unique(np.round(np.array(cells) / 0.05).astype(np.int64), axis=0) * 0.05
+            zc_ = -(cxy @ n_c[:2] + d_c) / n_c[2] + 0.02
+            q = np.concatenate([np.stack([cxy[:, 0] + dx * 0.05, cxy[:, 1] + dy * 0.05, zc_], 1)[:, None]
+                                for dx, dy in ((-1, -1), (1, -1), (1, 1), (-1, 1))], 1).reshape(-1, 3).astype(np.float32)
+            k0 = 4 * np.arange(len(cxy))[:, None]
+            backs.append((q, np.concatenate([k0 + [0, 1, 2], k0 + [0, 2, 3], k0 + [0, 2, 1], k0 + [0, 3, 2]]),
+                          np.median(face_colour(v, f, uv, piece, texs, onc), 0)))
+            print(f'ceiling backing: {len(cxy)} cells', flush=True)
+    parts = []
+    for k, tex in enumerate(texs):
+        s = piece == k
+        used, inv = np.unique(f[s], return_inverse=True)
+        ok, png = cv2.imencode('.png', cv2.cvtColor((np.clip(tex, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 3])
+        parts.append((v[used], inv.reshape(-1, 3), uv[used], png.tobytes()))
+    for b_ in backs:
+        if len(b_) == 4:                                                     # a textured backing (WB_TEXTURED)
+            q, tri_, img, uvq = b_
+            ok, png = cv2.imencode('.jpg', cv2.cvtColor((np.clip(img, 0, 1) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+            parts.append((q, tri_, uvq, png.tobytes())); continue
+        q, tri_, colr = b_
+        ok, png = cv2.imencode('.png', np.full((4, 4, 3), np.clip(colr[::-1] * 255, 0, 255), np.uint8))
+        parts.append((q, tri_, np.full((len(q), 2), 0.5, np.float32), png.tobytes()))
+    write_glb_multi(out, parts, mime='image/jpeg')
+    print(f'wall backing: behind {len(backs)} walls -> {out}')
+
+
+def main_demagenta():
+    v, f, uv, pc, tx = load_mesh(sys.argv[1]); parts = []; tot = 0
+    for k, t in enumerate(tx):
+        u8 = (np.clip(t[..., :3], 0, 1) * 255).astype(np.uint8)
+        m = ((u8[..., 0] > 150) & (u8[..., 2] > 150) & (u8[..., 1] < 120)).astype(np.uint8)
+        if m.any():
+            m = cv2.dilate(m, np.ones((5, 5), np.uint8)); tot += int(m.sum())
+            sc = 4 if max(u8.shape) > 4096 else 1
+            if sc > 1:                                                  # big atlas: inpaint a reduced copy, paste back only the holes
+                sm = cv2.resize(u8, None, fx=1 / sc, fy=1 / sc, interpolation=cv2.INTER_AREA); ms = cv2.resize(m, (sm.shape[1], sm.shape[0]), interpolation=cv2.INTER_NEAREST)
+                fill = cv2.resize(cv2.inpaint(sm, ms, 3, cv2.INPAINT_TELEA), (u8.shape[1], u8.shape[0]), interpolation=cv2.INTER_LINEAR)
+            else:
+                fill = cv2.inpaint(u8, m, 3, cv2.INPAINT_TELEA)
+            u8 = np.where(m[..., None] > 0, fill, u8)
+        s = np.asarray(pc) == k; uu, inv = np.unique(f[s], return_inverse=True)
+        ok, buf = cv2.imencode('.jpg', cv2.cvtColor(u8, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 93])
+        parts.append((v[uu], inv.reshape(-1, 3), uv[uu], buf.tobytes()))
+    write_glb_multi(sys.argv[2], parts, mime='image/jpeg'); print(f'{tot:,} magenta texels filled -> {sys.argv[2]}')
+
+
+COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'collision_export': main_collision_export, 'wall_backing': main_wall_backing, 'demagenta': main_demagenta}
 
 
 def main():
