@@ -6,8 +6,10 @@ objects measured in the photos.
 """
 from pathlib import Path
 import argparse
+import collections
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -50,6 +52,436 @@ def main_occluder_masks_all():
     print(f'{n} union masks ({made} photos segmented here) -> {O}')
 
 
+class Sam3Runtime:
+    def __init__(self, model='facebook/sam3', device='cuda', keep_images=8):
+        self.dev = device
+        self.model = Sam3Model.from_pretrained(model).to(device, dtype=torch.bfloat16).eval()
+        self.proc = Sam3Processor.from_pretrained(model)
+        self.vis = collections.OrderedDict(); self.keep = keep_images; self.txt = {}
+        self.stats = dict(encoder=0, text=0, decoder=0)
+
+    def _vision(self, image, key):
+        if key is not None and key in self.vis:
+            self.vis.move_to_end(key); return self.vis[key]
+        inp = self.proc(images=image, return_tensors='pt')
+        pv = inp['pixel_values'].to(self.dev, dtype=torch.bfloat16)
+        with torch.no_grad(): ve = self.model.get_vision_features(pixel_values=pv)
+        self.stats['encoder'] += 1
+        item = (ve, inp.get('original_sizes', None))
+        if key is not None:
+            self.vis[key] = item
+            while len(self.vis) > self.keep: self.vis.popitem(last=False)
+        return item
+
+    def _text(self, word):
+        if word not in self.txt:
+            ti = self.proc(text=word, return_tensors='pt').to(self.dev)
+            with torch.no_grad(): te = self.model.get_text_features(input_ids=ti['input_ids'], attention_mask=ti['attention_mask'], return_dict=True)
+            self.txt[word] = (te, ti['attention_mask'])                    # the output object: the model reads .pooler_output
+            self.stats['text'] += 1
+        return self.txt[word]
+
+    def _text_batch(self, words):
+        """the words' text features, padded to one length so they stack (cached per word)"""
+        need = [w for w in words if ('pad', w) not in self.txt]
+        if need:
+            ti = self.proc(text=need, return_tensors='pt', padding='max_length', max_length=32, truncation=True).to(self.dev)
+            with torch.no_grad():
+                te = self.model.get_text_features(input_ids=ti['input_ids'], attention_mask=ti['attention_mask'], return_dict=True)
+            for j, w in enumerate(need):
+                self.txt[('pad', w)] = (te.pooler_output[j], ti['attention_mask'][j])
+            self.stats['text'] += len(need)
+        return torch.stack([self.txt[('pad', w)][0] for w in words]), torch.stack([self.txt[('pad', w)][1] for w in words])
+
+    def segment_many(self, image, words, key=None, threshold=0.4, mask_threshold=0.5, batch=16):
+        """as segment(), the words decoded `batch` at a time on one copy of the image features (one decoder call per batch)"""
+        from transformers.models.sam3.modeling_sam3 import Sam3VisionEncoderOutput
+        ve, _ = self._vision(image, key)
+        H, W = (image.size[1], image.size[0]) if not isinstance(image, np.ndarray) else image.shape[:2]
+        rep = lambda x, n: None if x is None else (tuple(t.expand(n, *t.shape[1:]) for t in x) if isinstance(x, (tuple, list)) else x.expand(n, *x.shape[1:]))
+        out = {}
+        for i in range(0, len(words), batch):
+            ws = words[i:i + batch]
+            n = len(ws)
+            vb = Sam3VisionEncoderOutput(last_hidden_state=rep(ve.last_hidden_state, n), fpn_hidden_states=rep(ve.fpn_hidden_states, n),
+                                         fpn_position_encoding=rep(ve.fpn_position_encoding, n))
+            pe, am = self._text_batch(ws)
+            te = type('T', (), {})(); te.pooler_output = pe                # what the model reads off text_embeds
+            with torch.no_grad():
+                o = self.model(vision_embeds=vb, text_embeds=te, attention_mask=am)
+            self.stats['decoder'] += 1
+            rs = self.proc.post_process_instance_segmentation(o, threshold=threshold, mask_threshold=mask_threshold, target_sizes=[(H, W)] * n)
+            for w, r in zip(ws, rs):
+                out[w] = [(m.cpu().numpy() > 0, float(s)) for m, s in zip(r['masks'], r['scores'])]
+        return out
+
+    def segment(self, image, words, key=None, threshold=0.4, mask_threshold=0.5):
+        """image: PIL or HxWx3 uint8 -> {word: [(mask HxW bool, score)]}"""
+        ve, _ = self._vision(image, key); H, W = (image.size[1], image.size[0]) if hasattr(image, 'size') and not isinstance(image, np.ndarray) else image.shape[:2]
+        out = {}
+        for w in words:
+            te, am = self._text(w)
+            with torch.no_grad(): o = self.model(vision_embeds=ve, text_embeds=te, attention_mask=am)
+            self.stats['decoder'] += 1
+            r = self.proc.post_process_instance_segmentation(o, threshold=threshold, mask_threshold=mask_threshold, target_sizes=[(H, W)])[0]
+            out[w] = [(m.cpu().numpy() > 0, float(s)) for m, s in zip(r['masks'], r['scores'])]
+        return out
+
+
+def box_pose(t):
+    a = np.radians(t.get('yaw_deg', 0.0))
+    R = np.array([[np.cos(a), 0, -np.sin(a)], [np.sin(a), 0, np.cos(a)], [0, 1, 0]])   # columns: width, up, depth (as RoomPlan's)
+    P = np.eye(4); P[:3, :3] = R; P[:3, 3] = t['centre']
+    return P
+def main_item_masks():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--scene', type=Path, required=True); ap.add_argument('--bundle', type=Path, required=True)
+    ap.add_argument('--targets', type=Path, required=True); ap.add_argument('--per-piece', type=int, default=48)
+    ap.add_argument('--model', default='facebook/sam3')
+    a = ap.parse_args()
+    tj = a.scene / 'transforms.json'; T = json.loads(tj.read_text()); turns = T.get('upright_turns', 0)
+    c2w = np.load(a.bundle / 'device_poses.npy'); K = np.load(a.bundle / 'intrinsics.npy')
+    ba = a.bundle.parent / 'refine' / 'refined_drop.npz'                 # the bundle-adjusted poses where there are some (a merged
+    if ba.exists():                                                      # capture's second session moved up to 16 cm)
+        z_ = np.load(ba); c2w = z_['c2w']; K = z_['K']
+    rows = json.loads((a.bundle / 'frames.json').read_text())
+    targets = json.loads(a.targets.read_text())
+    from transformers import Sam3Model, Sam3Processor
+    model = Sam3Model.from_pretrained(a.model).to('cuda', dtype=torch.bfloat16).eval(); proc = Sam3Processor.from_pretrained(a.model)
+    ys, xs = np.mgrid[0:192, 0:256]
+    for t in targets:
+        P = box_pose(t); half = np.array(t['size']) / 2
+        inst = dict(pass_index=t['pass_index'], file_identifier=t['name'], category=t.get('category', 'item'), roomplan_id=t['name'],
+                    obj_pose_world=P.tolist(), gt_scales=list(t['size']), center_world=list(t['centre']), views=0, top=float(half[1]),                  # the top's offset above the box centre, as every reader takes it
+                    fitted_top_offset=0.0, aabb_world=[(np.array(t['centre']) - half.max()).tolist(), (np.array(t['centre']) + half.max()).tolist()])
+        old = next((i for i in T['instances'] if i['pass_index'] == t['pass_index']), None)
+        if old is None:
+            T['instances'].append(inst)
+        else:
+            old.update({k: inst[k] for k in ('obj_pose_world', 'gt_scales', 'center_world', 'aabb_world', 'top')})
+        for drop in t.get('absorbs', []):                            # a second RoomPlan box of the same thing
+            T['instances'] = [i for i in T['instances'] if i['pass_index'] != drop]
+        # photos that look at it from 0.5-4.5 m, spread by the direction they look from
+        cand = []
+        for k in range(len(c2w)):
+            q = np.linalg.inv(c2w[k]) @ np.r_[t['centre'], 1]
+            if not 0.5 < q[2] < 4.5: continue
+            u = K[k][0, 0] * q[0] / q[2] + K[k][0, 2]; v = K[k][1, 1] * q[1] / q[2] + K[k][1, 2]
+            if 80 < u < 880 and 60 < v < 660:
+                d = c2w[k][:3, 3] - t['centre']
+                el = int(np.degrees(np.arctan2(d[2], np.linalg.norm(d[:2]))) // 15)       # how high the camera looks from, too
+                cand.append(((int(np.degrees(np.arctan2(d[1], d[0])) // 10), el), q[2], k))
+        by = {}
+        for b, dist, k in sorted(cand, key=lambda x: x[1]):
+            by.setdefault(b, []).append(k)
+        picks = []
+        while len(picks) < a.per_piece and any(by.values()):
+            for b in sorted(by):
+                if by[b] and len(picks) < a.per_piece: picks.append(by[b].pop(0))
+        mdir = a.scene / 'masks' / f"obj{t['pass_index']:02d}"
+        if mdir.exists():
+            shutil.move(str(mdir), str(mdir) + '_old') if not Path(str(mdir) + '_old').exists() else shutil.rmtree(mdir)
+        mdir.mkdir(parents=True, exist_ok=True)
+        kept = 0
+        for k in picks:
+            im = Image.open(a.bundle / rows[k]['rgb']).convert('RGB')
+            masks = []                                                               # (mask, from an "also" word)
+            for w_ in [t['word']] + list(t.get('also', [])):
+                inp = proc(images=im, text=w_, return_tensors='pt').to('cuda')
+                inp = {n: (x.to(torch.bfloat16) if torch.is_tensor(x) and x.is_floating_point() else x) for n, x in inp.items()}
+                with torch.no_grad():
+                    out = model(**inp)
+                res = proc.post_process_instance_segmentation(out, threshold=0.35, mask_threshold=0.5, target_sizes=[im.size[::-1]])[0]
+                masks += [(m_, w_ != t['word']) for m_ in res['masks']]
+            extra = None
+            depth = np.asarray(Image.open(a.bundle / rows[k]['depth'])).astype(np.float32) / 1000
+            sx = depth.shape[1] / im.size[0]; Kk = K[k] * sx
+            best = None
+            qc = np.linalg.inv(c2w[k]) @ np.r_[t['centre'], 1]; sxi = im.size[0] / 960.0
+            cen_px = (int((K[k][0, 0] * qc[0] / qc[2] + K[k][0, 2]) * sxi), int((K[k][1, 1] * qc[1] / qc[2] + K[k][1, 2]) * sxi))
+            for m, is_extra in masks:
+                m = m.cpu().numpy().astype(np.uint8)
+                if t.get('by_centre'):                                       # too small / thin for the LiDAR (a track light):
+                    uc, vc = cen_px; r_ = int(t.get('by_centre_px', 12) * sxi)   # the tightest mask over the centre's projection
+                    if 0 <= vc < m.shape[0] and 0 <= uc < m.shape[1] and m[max(vc - r_, 0):vc + r_ + 1, max(uc - r_, 0):uc + r_ + 1].any()\
+                            and m.sum() < 0.05 * m.size and (best is None or m.sum() < best[1].sum()):
+                        best = (1.0, m)
+                    continue
+                small = cv2.erode(cv2.resize(m, depth.shape[::-1], interpolation=cv2.INTER_NEAREST), np.ones((3, 3), np.uint8)) > 0
+                sel = small & (depth > 0.2)
+                if sel.sum() < 6: continue
+                x = (xs[sel] - Kk[0, 2]) / Kk[0, 0] * depth[sel]; y = (ys[sel] - Kk[1, 2]) / Kk[1, 1] * depth[sel]
+                W = np.c_[x, y, depth[sel]] @ c2w[k][:3, :3].T + c2w[k][:3, 3]
+                local = (W - t['centre']) @ P[:3, :3]
+                inside = (np.abs(local) <= half + 0.12).all(1).mean()
+                if 'zmin' in t and np.median(W[:, 2]) < t['zmin']: continue          # the top chair of a stack: its LiDAR high up
+                if 'hue' in t:                                                       # colour of the masked pixels (OpenCV hue 0-180)
+                    hsv = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2HSV)[m > 0]
+                    if not (t['hue'][0] <= np.median(hsv[:, 0]) <= t['hue'][1] and np.median(hsv[:, 1]) >= t.get('sat', 50)): continue
+                if is_extra:                                                         # an "also" word (a whiteboard's stand): added to
+                    if inside > 0.4: extra = m if extra is None else np.maximum(extra, m)   # what the main word found
+                    continue
+                if t.get('union') and inside > t.get('inside_min', 0.4):                                 # SAM 3 split it (a seat, a back): all its parts
+                    best = (inside, m if best is None else np.maximum(best[1], m)); continue
+                if inside > t.get('inside_min', 0.6) and (best is None or inside > best[0]): best = (inside, m)
+            if best is None: continue
+            if extra is not None: best = (best[0], np.maximum(best[1], extra))
+            if 'zcut' in t:                                                          # pixels whose LiDAR lies under it go (the chair it is stacked on)
+                zz = np.full(depth.shape, np.inf, np.float32); ok = depth > 0.2
+                x = (xs[ok] - Kk[0, 2]) / Kk[0, 0] * depth[ok]; y = (ys[ok] - Kk[1, 2]) / Kk[1, 1] * depth[ok]
+                zz[ok] = (np.c_[x, y, depth[ok]] @ c2w[k][:3, :3].T + c2w[k][:3, 3])[:, 2]
+                low = cv2.resize((zz < t['zcut']).astype(np.uint8), best[1].shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+                best = (best[0], (best[1] > 0) & ~low)
+                if best[1].sum() < 2000: continue
+            up = np.ascontiguousarray(np.rot90(best[1].astype(np.uint8), -turns))
+            up = cv2.resize(up, (T['w'], T['h']), interpolation=cv2.INTER_NEAREST) * 255
+            Image.fromarray(up.astype(np.uint8)).save(mdir / f'{k:04d}.png'); kept += 1
+        print(f"obj{t['pass_index']:02d} {t['name']} ({t['word']}): {len(cand)} photos look at it, {len(picks)} tried, {kept} masks kept", flush=True)
+    shutil.copy(tj, str(tj) + '.before_item_masks') if not Path(str(tj) + '.before_item_masks').exists() else None
+    tj.write_text(json.dumps(T))
+
+
+SCENES = Path(ART + '/scenes')
+STRUCTURE = {'wall', 'floor', 'ceiling', 'room', 'classroom', 'office', 'interior', 'building', 'hardwood', 'wood floor',
+             'floor tile', 'tile', 'window', 'door', 'doorway', 'stair', 'step', 'corridor', 'hall', 'home', 'house',
+             'apartment', 'bedroom', 'living room', 'kitchen', 'bathroom', 'lecture hall', 'auditorium', 'school',
+             'white', 'black', 'gray', 'grey', 'brown', 'beige', 'blue', 'red', 'green', 'light', 'dark', 'empty', 'sit',
+             'stand', 'hang', 'mount', 'lead to', 'open', 'person', 'man', 'woman', 'student', 'shadow', 'reflection',
+             # surface markings and parts of other things: not objects of their own (the same list for every room)
+             'mark', 'writing', 'crack', 'stain', 'tile flooring', 'wheel', 'door handle', 'handle', 'plug', 'wire', 'cable',
+             'beam', 'pillar', 'pole', 'sign', 'text', 'logo', 'pattern', 'line', 'corner', 'edge', 'surface',
+             # materials and openings: what a surface is made of / a hole in it, not a thing on it
+             'marble', 'granite', 'stone', 'concrete', 'cement', 'wood', 'glass', 'glass door', 'sliding door', 'window frame', 'laundry', 'utensil'}
+PROBE = ['security camera', 'air purifier', 'smoke detector', 'fire extinguisher', 'exit sign', 'wall clock', 'light switch',
+         'power outlet', 'thermostat', 'trash can', 'radiator', 'speaker', 'air conditioner', 'ceiling light', 'track light',
+         'lectern']
+def main_object_list():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True); ap.add_argument('--tags', required=True); ap.add_argument('--out', required=True)
+    ap.add_argument('--photos', type=int, default=300); ap.add_argument('--min-frac', type=float, default=0.02)
+    ap.add_argument('--min-views', type=int, default=3); ap.add_argument('--floor', type=float, default=None)
+    a = ap.parse_args()
+    t0 = time.time()
+    B = SCENES / f'{a.capture}_960_rgbd'
+    z = np.load(B / 'refine' / 'refined_drop.npz') if (B / 'refine' / 'refined_drop.npz').exists() else None
+    c2w = z['c2w'] if z is not None else np.load(B / 'capture' / 'device_poses.npy')
+    K = z['K'] if z is not None else np.load(B / 'capture' / 'intrinsics.npy')
+    rows = json.loads((B / 'capture' / 'frames.json').read_text())
+    tags = json.loads(Path(a.tags).read_text())
+    words = [w for w, f in tags.items() if f >= a.min_frac and w not in STRUCTURE
+             and not any(x in w.split() for x in ('floor', 'flooring', 'wall', 'ceiling', 'room', 'floorboard'))]   # surfaces, not objects
+    words += [w for w in PROBE if w not in words]
+    print(f'{len(words)} words: {", ".join(words)}', flush=True)
+    from .segment import Sam3Runtime
+    rt = Sam3Runtime(keep_images=1)
+    pick = np.linspace(0, len(c2w) - 1, a.photos).astype(int)
+    dets = {w: [] for w in words}                                    # word -> [(photo, centroid, points, score)]
+    cache = Path(a.out).with_suffix('.dets.npy')
+    if cache.exists():
+        cd = np.load(cache, allow_pickle=True).item()
+        if isinstance(cd, dict) and cd.get('_pick') == [int(x) for x in pick]:   # per word: only new words are detected
+            have = [w for w in words if w in cd]
+            dets.update({w: cd[w] for w in have})
+            seg_words = [w for w in words if w not in cd]
+            print(f'detections from {cache}: {len(have)} words; new: {seg_words}', flush=True)
+            if not seg_words:
+                pick = []
+    if 'seg_words' not in dir():
+        seg_words = words
+    for n_, k in enumerate(pick):
+        if n_ % 20 == 0:
+            print(f'photo {n_}/{len(pick)}  {rt.stats}  {time.time() - t0:.0f}s', flush=True)
+        im = Image.open(B / 'capture' / rows[k]['rgb']).convert('RGB')
+        depth = np.asarray(Image.open(B / 'capture' / rows[k]['depth'])).astype(np.float32) / 1000
+        sx = depth.shape[1] / im.size[0]
+        Kk = K[k] * sx
+        Kk[2, 2] = 1
+        res = rt.segment_many(im, seg_words, key=int(k), threshold=0.45)
+        for w, ms in res.items():
+            for m, sc in ms:
+                if m.mean() > 0.33 or m.sum() < 40:                  # a wall, a floor, a whole scene: not an object
+                    continue
+                small = cv2.resize(m.astype(np.uint8), depth.shape[::-1], interpolation=cv2.INTER_NEAREST)
+                small = cv2.erode(small, np.ones((3, 3), np.uint8)) > 0 if small.sum() > 30 else small > 0
+                sel = small & (depth > 0.2)
+                if sel.sum() < 3:
+                    continue
+                ys, xs = np.nonzero(sel)
+                d = depth[sel]
+                med = np.median(d)
+                keep = np.abs(d - med) < max(0.15, 0.1 * med)        # the object, not the wall behind its edges
+                P = np.c_[(xs[keep] - Kk[0, 2]) / Kk[0, 0] * d[keep], (ys[keep] - Kk[1, 2]) / Kk[1, 1] * d[keep], d[keep]]
+                W = P @ c2w[k][:3, :3].T + c2w[k][:3, 3]
+                if len(W) < 3 or not np.isfinite(W).all():
+                    continue
+                dets[w].append((int(k), np.median(W, 0), W[::max(1, len(W) // 200)], sc))
+    if len(pick):
+        np.save(cache, np.array(dict({**(cd if cache.exists() and isinstance(cd, dict) else {}), **dets}, _words=words, _pick=[int(x) for x in np.linspace(0, len(c2w) - 1, a.photos).astype(int)]), dtype=object), allow_pickle=True)
+    print(f'SAM 3 over {len(pick)} photos: {rt.stats}  {time.time() - t0:.0f}s', flush=True)
+    floor = a.floor if a.floor is not None else float(np.percentile(np.concatenate(
+        [np.concatenate([d[2] for d in v]) for v in dets.values() if v] or [np.zeros((1, 3))])[:, 2], 1))
+    objs = []
+    from scipy.cluster.hierarchy import fcluster, linkage
+    for w, ds in dets.items():
+        if len(ds) < a.min_views:
+            continue
+        C = np.array([d[1] for d in ds])
+        lab = fcluster(linkage(C, 'single'), 0.35, 'distance') if len(C) > 1 else np.ones(1, int)   # chains of masks 35 cm apart
+        for c in set(lab):
+            mem = [ds[i] for i in np.nonzero(lab == c)[0]]
+            views = len({d[0] for d in mem})
+            if views < a.min_views:
+                continue
+            P = np.concatenate([d[2] for d in mem])
+            cen = np.median(P, 0)
+            P = P[np.linalg.norm(P - cen, axis=1) < 3.0]
+            xy = P[:, :2] - cen[:2]
+            ev, evec = np.linalg.eigh(np.cov(xy.T)) if len(xy) > 3 else (np.ones(2), np.eye(2))
+            yaw = float(np.degrees(np.arctan2(evec[1, 1], evec[0, 1])))
+            R = np.array([[np.cos(np.radians(yaw)), -np.sin(np.radians(yaw))], [np.sin(np.radians(yaw)), np.cos(np.radians(yaw))]])
+            loc = xy @ R
+            lo = np.r_[np.percentile(loc, 5, 0), np.percentile(P[:, 2], 5)]
+            hi = np.r_[np.percentile(loc, 95, 0), np.percentile(P[:, 2], 95)]
+            size = np.maximum(hi - lo, 0.03)
+            mid = np.r_[cen[:2] + R @ ((lo[:2] + hi[:2]) / 2), (lo[2] + hi[2]) / 2]
+            e = np.sort(size)[::-1]
+            shape = 'linear' if e[0] > 5 * e[1] and e[1] < 0.15 else ('panel' if e[2] < 0.06 and e[1] > 0.25 else 'blob')
+            objs.append(dict(word=w, centre=mid.round(3).tolist(), size=size.round(3).tolist(), yaw_deg=round(yaw, 1),
+                             fixed=bool(lo[2] > floor + 0.4), shape=shape, views=views,
+                             score=round(float(np.mean([d[3] for d in mem])), 3), source='detected'))
+    # one thing found under two words (a "lectern" that is also a "podium"): the better-seen word keeps it
+    objs.sort(key=lambda o: -o['views'])
+    kept = []
+    for o in objs:
+        if any(np.linalg.norm(np.subtract(o['centre'], q['centre'])) < 0.5 * max(max(o['size']), max(q['size']), 0.2) for q in kept):
+            continue
+        kept.append(o)
+    # RoomPlan's objects: an instance inside a RoomPlan box (grown 20 cm) is that object
+    rp_path = Path(json.loads((B / 'scene.json').read_text())['source']) / 'roomplan.json' if (B / 'scene.json').exists() else None
+    rp = []
+    if rp_path and rp_path.exists():
+        A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]          # ARKit y-up -> the room's z-up
+        for i, o in enumerate(json.loads(rp_path.read_text()).get('objects', [])):
+            M = A @ np.array(o['transform']).reshape(4, 4).T
+            rp.append(dict(word=o.get('category', 'object'), centre=M[:3, 3].round(3).tolist(), size=np.array(o['dimensions'])[[0, 2, 1]].round(3).tolist(),
+                           yaw_deg=round(float(np.degrees(np.arctan2(M[1, 0], M[0, 0]))), 1), fixed=False, shape='blob', views=0,
+                           source='roomplan', roomplan_index=i, inv=np.linalg.inv(M)))
+    new = []
+    for o in kept:
+        inside = None
+        for r in rp:
+            q = r['inv'] @ np.r_[o['centre'], 1]
+            if (np.abs(q[:3]) <= np.array(r['size'])[[0, 2, 1]] / 2 + 0.2).all():
+                inside = r
+                break
+        if inside is not None:
+            inside.setdefault('words', []).append(o['word'])
+        else:
+            new.append(o)
+    for r in rp:
+        r.pop('inv')
+    allobj = rp + new
+    for i, o in enumerate(new):
+        o['name'] = f"{o['word'].replace(' ', '_')}_{i}"
+    Path(a.out).write_text(json.dumps(allobj, indent=1))
+    targets = [dict(pass_index=200 + i, word=o['word'], name=o['name'], category=('fixture' if o['fixed'] else 'item'), centre=o['centre'],
+                    size=[o['size'][0], o['size'][2], o['size'][1]], yaw_deg=o['yaw_deg'], new=True,
+                    **({'by_centre': True} if max(o['size']) < 0.25 else {})) for i, o in enumerate(new) if o['shape'] != 'linear']
+    Path(a.out).with_name(Path(a.out).stem + '_targets.json').write_text(json.dumps(targets, indent=1))
+    from collections import Counter
+    print(f'{len(rp)} RoomPlan objects, {len(new)} more found: {dict(Counter((o["word"], "fixed" if o["fixed"] else "movable", o["shape"]) for o in new))}', flush=True)
+    print(f'wrote {a.out}  {time.time() - t0:.0f}s')
+
+
+SCENES = Path(ART + '/scenes')
+VAGUE = {'electronic', 'appliance', 'home appliance', 'device', 'equipment', 'machine', 'fixture', 'object', 'tool',
+         'electronic device', 'lighting', 'light', 'office supply', 'item', 'thing', 'box'}
+SPECIFIC = ['air conditioner', 'projector', 'air purifier', 'speaker', 'security camera', 'smoke detector', 'wall clock',
+            'television', 'monitor', 'router', 'thermostat', 'fire alarm', 'ceiling light', 'track light', 'fluorescent light',
+            'light fixture', 'exit sign', 'fan', 'heater', 'printer', 'whiteboard', 'projection screen', 'vent']
+def colour_name(rgb_pixels):
+    hsv = cv2.cvtColor(rgb_pixels.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2HSV).reshape(-1, 3)
+    h, s, v = np.median(hsv, 0)
+    if v < 60:
+        return 'black'
+    if s < 40:
+        return 'white' if v > 170 else 'grey'
+    for lo, hi, n in ((0, 10, 'red'), (10, 25, 'orange'), (25, 35, 'yellow'), (35, 85, 'green'), (85, 130, 'blue'), (130, 160, 'purple'), (160, 181, 'red')):
+        if lo <= h < hi:
+            return n
+    return ''
+def main_specific_words():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True); ap.add_argument('--objects', required=True); ap.add_argument('--targets', required=True)
+    ap.add_argument('--tags', required=True); ap.add_argument('--floor', type=float, required=True); ap.add_argument('--crops', type=int, default=6)
+    a = ap.parse_args()
+    B = SCENES / f'{a.capture}_960_rgbd'
+    z = np.load(B / 'refine' / 'refined_drop.npz')
+    c2w, K = z['c2w'], z['K']
+    rows = json.loads((B / 'capture' / 'frames.json').read_text())
+    tags = json.loads(Path(a.tags).read_text())
+    cands = sorted(set(SPECIFIC) - VAGUE)                      # object words only (room tags such as 'kitchen floor' are scenes)
+    objs = json.loads(Path(a.objects).read_text())
+    tg = json.loads(Path(a.targets).read_text())
+    by_name = {t['name']: t for t in tg}
+    from .segment import Sam3Runtime
+    rt = Sam3Runtime(keep_images=1)
+    changed = 0
+    for o in objs:
+        if o.get('source') != 'detected':
+            continue
+        c = np.array(o['centre'])
+        # the photos that see it closest and most head-on, the object in the middle of the crop
+        cand = []
+        for k in range(0, len(c2w), 3):
+            q = np.linalg.inv(c2w[k]) @ np.r_[c, 1]
+            if not 0.4 < q[2] < 6:
+                continue
+            u = K[k][0, 0] * q[0] / q[2] + K[k][0, 2]; v = K[k][1, 1] * q[1] / q[2] + K[k][1, 2]
+            if 100 < u < 860 and 80 < v < 640:
+                cand.append((q[2], k, u, v))
+        cand.sort()
+        crops = []
+        for dist, k, u, v in cand[:a.crops]:
+            im = np.asarray(Image.open(B / 'capture' / rows[k]['rgb']).convert('RGB'))
+            r = int(np.clip(K[k][0, 0] * max(o['size']) / dist * 1.2, 48, 300))
+            y0, x0 = int(max(0, v - r)), int(max(0, u - r))
+            crops.append((im[y0:int(v + r), x0:int(u + r)], (int(v) - y0, int(u) - x0)))
+        if not crops:
+            continue
+        word = o['word']
+        if word in VAGUE:
+            score = {w: 0.0 for w in cands}
+            for im, (cy, cx) in crops:
+                res = rt.segment_many(Image.fromarray(im), cands, threshold=0.3)
+                for w, ms in res.items():
+                    best = max([s for m, s in ms if m[max(0, cy - 3):cy + 4, max(0, cx - 3):cx + 4].any()], default=0.0)
+                    score[w] += best / len(crops)
+            w_best = max(score, key=score.get)
+            if score[w_best] > 0.35:
+                word = w_best
+        # colour and place: the prompt
+        im, (cy, cx) = crops[0]
+        res = rt.segment_many(Image.fromarray(im), [word], threshold=0.3)[word]
+        m = next((m for m, s in res if m[max(0, cy - 3):cy + 4, max(0, cx - 3):cx + 4].any()), None)
+        col = colour_name(im[m]) if m is not None and m.sum() > 30 else ''
+        top = c[2] + o['size'][2] / 2
+        place = 'ceiling' if top > a.floor + 2.3 else ('floor' if c[2] - o['size'][2] / 2 < a.floor + 0.15 else 'wall')   # several ceiling levels
+        prompt = ' '.join(x for x in (col, place if word not in ('ceiling light', 'smoke detector') else '', word) if x)
+        if word != o['word']:
+            changed += 1
+        o['vague_word'] = o['word'] if word != o['word'] else None
+        o['word'], o['prompt'] = word, prompt
+        if o['name'] in by_name:
+            by_name[o['name']]['word'] = prompt                # what SAM 3 is asked for the masks
+            by_name[o['name']]['type'] = word
+        print(f"{o['name']}: {o['vague_word'] or o['word']} -> \"{prompt}\"", flush=True)
+    for p in (a.objects, a.targets):
+        if not Path(p + '.before_specific').exists():
+            shutil.copy(p, p + '.before_specific')
+    Path(a.objects).write_text(json.dumps(objs, indent=1))
+    Path(a.targets).write_text(json.dumps(tg, indent=1))
+    print(f'{changed} vague words made specific; prompts for {sum(1 for o in objs if o.get("prompt"))} objects')
 
 
 SCENES = Path(ART + '/scenes')
@@ -827,7 +1259,7 @@ def main_segment_glass_sam3():
     print(f"{len(rows)} photos, glass in {sum(row['share'] > 0 for row in rows)} of them, mean share {np.mean([row['share'] for row in rows]):.3f} -> {output}")
 
 
-COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'fixture_gdino': main_fixture_gdino, 'fixture_seg': main_fixture_seg, 'bar_lines': main_bar_lines, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
+COMMANDS = {'occluder_masks_all': main_occluder_masks_all, 'item_masks': main_item_masks, 'object_list': main_object_list, 'specific_words': main_specific_words, 'fixture_gdino': main_fixture_gdino, 'fixture_seg': main_fixture_seg, 'bar_lines': main_bar_lines, 'segment_furniture_sam3': main_segment_furniture_sam3, 'segment_people_sam3': main_segment_people_sam3, 'segment_things_sam3': main_segment_things_sam3, 'segment_glass_sam3': main_segment_glass_sam3}
 
 
 def main():
