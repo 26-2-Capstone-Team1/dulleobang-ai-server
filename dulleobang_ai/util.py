@@ -402,6 +402,89 @@ def lattice(gray):
         if abs(t1[0] * t[1] - t1[1] * t[0]) > 0.3 * np.linalg.norm(t1) * np.linalg.norm(t):
             return t1, t
     return None
+def control_image(img_u8, hole, px):
+    """img_u8 HxWx3 (hole pixels ignored), hole HxW bool, px metres per pixel -> (HxW uint8 edge map, description)"""
+    H, W = hole.shape
+    rim = cv2.dilate(hole.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(bool)
+    e_out = edges(img_u8)
+    e_out[rim] = 0
+    ctrl = e_out.copy()
+    # long straight lines (a skirting board, a floor-wall seam, a panel joint) run on across the hole
+    lines = cv2.HoughLinesP(e_out, 1, np.pi / 360, 80, minLineLength=max(30, int(0.3 / px)), maxLineGap=8)
+    across = np.zeros_like(ctrl)
+    n_lines = 0
+    for x1, y1, x2, y2 in (lines.reshape(-1, 4) if lines is not None else []):
+        d = np.array([x2 - x1, y2 - y1], np.float64)
+        d /= max(np.linalg.norm(d), 1e-6)
+        p0 = np.array([x1, y1]) - 2 * max(H, W) * d
+        p1 = np.array([x1, y1]) + 2 * max(H, W) * d
+        t = np.zeros_like(ctrl)
+        cv2.line(t, tuple(int(v) for v in p0), tuple(int(v) for v in p1), 255, 1)
+        if (t[hole] > 0).sum() > 20:
+            across |= t
+            n_lines += 1
+    ctrl[hole] |= across[hole]
+    # the repeat, from the largest fully seen square
+    dist = cv2.distanceTransform((~rim).astype(np.uint8), cv2.DIST_L2, 5)
+    y, x = np.unravel_index(np.argmax(dist), dist.shape)
+    r = int(min(dist[y, x] * 0.7, 160, y, x, H - y, W - x))             # the patch stays inside the image
+    rep = 'none'
+    yy, xx = np.nonzero(hole)
+    if r >= 48 and len(yy):
+        P = img_u8[y - r:y + r, x - r:x + r]
+        eP = edges(P)
+        L = lattice(cv2.cvtColor(P, cv2.COLOR_RGB2GRAY).astype(np.float32))
+        if L is not None:
+            T = np.stack(L, 1)                                         # columns t1, t2 (x, y)
+            if abs(np.linalg.det(T)) > 50:
+                c = np.linalg.solve(T, np.stack([xx - x, yy - y]).astype(np.float64))
+                q = T @ (c - np.floor(c))                               # into one cell anchored at the patch centre
+                qx = np.clip((q[0] + r - np.abs(T[0]).sum() / 2).astype(int), 0, 2 * r - 1)
+                qy = np.clip((q[1] + r - np.abs(T[1]).sum() / 2).astype(int), 0, 2 * r - 1)
+                ctrl[yy, xx] |= eP[qy, qx]
+                rep = f'lattice {np.linalg.norm(L[0]) * px * 100:.0f}/{np.linalg.norm(L[1]) * px * 100:.0f} cm'
+        if rep == 'none':
+            for ax in (0, 1):                                          # a 1D period: slats (along x), courses (along y)
+                prof = eP.astype(np.float32).mean(ax)
+                prof -= prof.mean()
+                ac = np.correlate(prof, prof, 'full')[len(prof) - 1:]
+                ac /= max(ac[0], 1e-9)
+                neg = np.nonzero(ac < 0)[0]                            # grain stays correlated at small lags:
+                lo, hi = (int(neg[0]) if len(neg) else len(ac)), len(ac) // 2   # look past the first zero crossing
+                if hi > lo + 2 and ac[lo:hi].max() > 0.35:
+                    per = lo + int(np.argmax(ac[lo:hi]))
+                    if ax == 0:
+                        ctrl[yy, xx] |= eP[r, np.clip((xx - x) % per + r - per // 2, 0, 2 * r - 1)]
+                    else:
+                        ctrl[yy, xx] |= eP[np.clip((yy - y) % per + r - per // 2, 0, 2 * r - 1), r]
+                    rep = f'{"x" if ax == 0 else "y"}-period {per * px * 100:.1f} cm'
+                    break
+    return ctrl, f'{n_lines} lines, {rep}'
+def hole_mask(S, px, rng, kind=None):
+    """what removed furniture leaves unseen on a plane image (S x S, px m/px): 1-3 footprints (floor: rotated
+    rectangles 0.4-1.2 m; wall: bands from the bottom edge), sometimes a free-form stroke, plus a 5 cm contact-shadow
+    band; 8-50 % of the image"""
+    kind = kind or ('wall' if rng.random() < 0.5 else 'floor')
+    for _ in range(20):
+        m = np.zeros((S, S), np.uint8)
+        for _ in range(rng.integers(1, 4)):
+            if kind == 'wall':                                         # at most most of the image (fine px: big in pixels)
+                w, h = min(rng.uniform(0.4, 1.3) / px, 0.7 * S), min(rng.uniform(0.3, 0.9) / px, 0.6 * S)
+                x0 = rng.uniform(-0.2 * w, S - 0.8 * w)
+                y0 = S - h + rng.uniform(-0.1, 0.25) * S
+                cv2.rectangle(m, (int(x0), int(y0)), (int(x0 + w), int(y0 + h)), 1, -1)
+            else:
+                w, h = min(rng.uniform(0.4, 1.2) / px, 0.7 * S), min(rng.uniform(0.4, 0.75) / px, 0.6 * S)
+                box = cv2.boxPoints(((rng.uniform(0.2, 0.8) * S, rng.uniform(0.2, 0.8) * S), (w, h), rng.uniform(0, 180)))
+                cv2.fillPoly(m, [box.astype(np.int32)], 1)
+        if rng.random() < 0.3:                                         # a chair's legs / a bag: a thick stroke
+            pts = (rng.uniform(0.1, 0.9, (rng.integers(3, 7), 2)) * S).astype(np.int32)
+            cv2.polylines(m, [pts], False, 1, max(1, int(min(rng.uniform(0.05, 0.2) / px, 0.15 * S))))
+        k = int(0.05 / px) | 1
+        m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        if 0.08 < m.mean() < 0.5:
+            return m.astype(bool)
+    return m.astype(bool)
 def smooth_fill(img, hole, known=None, margin=600):
     """the hole's neighbourhood only (its box + margin px): the light far away does not reach it anyway"""
     if not hole.any():
