@@ -8,16 +8,32 @@ from pathlib import Path
 import argparse
 import json
 import math
+import os
 import sys
 import time
 
+from PIL import Image
+from diffusers import StableDiffusionInpaintPipeline
 from torch.utils.data import DataLoader, Dataset
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .util import control_image, hole_mask
+from .util import control_image, hole_mask, smooth_fill
+
+ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
+
+
+def main_sd_inpaint_helper():
+    z = np.load(sys.argv[1])
+    pipe = StableDiffusionInpaintPipeline.from_pretrained('sd2-community/stable-diffusion-2-inpainting', torch_dtype=torch.float16).to('cuda')
+    pipe.set_progress_bar_config(disable=True)
+    h, w = z['mask'].shape
+    y = pipe(prompt=str(z['prompt']), negative_prompt=str(z['negative']), image=Image.fromarray(z['image']), mask_image=Image.fromarray(z['mask']),
+             height=h, width=w, num_inference_steps=30, guidance_scale=6.0, generator=torch.Generator('cuda').manual_seed(0),
+             strength=float(z['strength']) if 'strength' in z else 1.0).images[0]
+    np.save(sys.argv[2], np.asarray(y))
 
 
 BASE = 'diffusers/stable-diffusion-xl-1.0-inpainting-0.1'
@@ -26,6 +42,8 @@ VAE = 'madebyollin/sdxl-vae-fp16-fix'
 CANNY = 3                                                      # ControlNet-Union's canny / lineart control type
 PROMPTS = {'floor': 'floor of an empty room, photo', 'wall': 'wall of an empty room, photo',
            'ceiling': 'ceiling of an empty room, photo', 'surface': 'surface of an empty room, photo'}
+def prompt_of(cls):
+    return PROMPTS.get(cls, PROMPTS['surface'])
 class Pairs(Dataset):
     def __init__(self, root, holdout, seed=0, only_holdout=False, fixed=False):
         hold = set(Path(holdout).read_text().split()) if holdout else set()
@@ -238,7 +256,247 @@ def main_train_fill_lora():
         print(f'done {step} steps {(time.time() - t0) / 60:.0f} min', flush=True)
 
 
-COMMANDS = {'train_fill_lora': main_train_fill_lora}
+NEG = 'furniture, chair, table, desk, object, person, rug, mat, carpet runner, painting, picture, text, shadow, stain, blurry, lowres'
+OBJECT_WORDS = ['chair', 'table', 'furniture', 'object', 'person', 'bag', 'box']
+class FillModel:
+    def __init__(self, lora, steps=30, size=1024, check=True):
+        from diffusers import AutoencoderKL, ControlNetUnionModel, StableDiffusionXLControlNetUnionInpaintPipeline
+        from huggingface_hub import snapshot_download
+        cdir = Path(snapshot_download(CNET, allow_patterns=['config_promax.json', 'diffusion_pytorch_model_promax.safetensors']))
+        local = (Path(lora).parent if lora and lora != 'base' else Path(ART + '/models/fill_lora')) / '_controlnet'
+        local.mkdir(exist_ok=True)
+        for dst, src in (('config.json', 'config_promax.json'), ('diffusion_pytorch_model.safetensors', 'diffusion_pytorch_model_promax.safetensors')):
+            if not (local / dst).exists():
+                (local / dst).symlink_to(cdir / src)
+        dt = torch.float16
+        cnet = ControlNetUnionModel.from_pretrained(local, torch_dtype=dt)
+        vae = AutoencoderKL.from_pretrained(VAE, torch_dtype=dt)
+        self.pipe = StableDiffusionXLControlNetUnionInpaintPipeline.from_pretrained(BASE, controlnet=cnet, vae=vae, torch_dtype=dt, variant='fp16').to('cuda')
+        if lora and lora != 'base':                   # 'base': the model as released, no LoRA
+            self.merged = merge_lora(self.pipe.unet, lora)               # into the weights: no LoRA cost per step
+        self.pipe.set_progress_bar_config(disable=True)
+        self.pipe.unet.compile(mode='default', dynamic=False)   # Triton kernels (fixed window size); in place: the pipeline still sees a UNet
+        self.steps, self.size = steps, size
+        self.emb = {}
+        self.sam = None
+        if check:
+            from .segment import Sam3Runtime
+            self.sam = Sam3Runtime(keep_images=1)
+
+    def _prompt(self, cls):
+        if cls not in self.emb:
+            with torch.no_grad():
+                pe, ne, pp, np_ = self.pipe.encode_prompt(prompt_of(cls), device='cuda', num_images_per_prompt=1,
+                                                         do_classifier_free_guidance=True, negative_prompt=NEG)
+            self.emb[cls] = (torch.cat([ne, pe]), torch.cat([np_, pp]))
+        return self.emb[cls]
+
+    @torch.no_grad()
+    def _window(self, img, hole, px, cls, seed, guidance=5.0, cscale=0.8):
+        """the same model the LoRA was trained in (train_fill_lora.py): the 9-channel inpainting UNet fed [noisy latents,
+        mask, masked-image latents] plus the ControlNet-Union residuals (canny mode) of the control image; Euler, CFG"""
+        ctrl, info = control_image(img, hole, px)
+        S = img.shape[0]
+        dev, dt = 'cuda', torch.float16
+        p = self.pipe
+        sf = p.vae.config.scaling_factor
+        x = torch.tensor(img, device=dev).permute(2, 0, 1)[None].to(dt) / 127.5 - 1
+        m = torch.tensor(hole, device=dev)[None, None].to(dt)
+        mlat = p.vae.encode(x * (1 - m)).latent_dist.mode() * sf
+        m_lat = torch.nn.functional.interpolate(m, size=mlat.shape[-2:], mode='nearest')
+        c = torch.tensor(ctrl, device=dev)[None, None].to(dt).repeat(1, 3, 1, 1) / 255
+        pe, pooled = self._prompt(cls)
+        tids = torch.tensor([[S, S, 0, 0, S, S]] * 2, device=dev, dtype=dt)
+        cond = dict(text_embeds=pooled, time_ids=tids)
+        ctype = torch.zeros(2, p.controlnet.config.num_control_type, device=dev, dtype=dt); ctype[:, CANNY] = 1
+        sch = p.scheduler
+        sch.set_timesteps(self.steps, device=dev)
+        g = torch.Generator(dev).manual_seed(seed)
+        lat = torch.randn(mlat.shape, generator=g, device=dev, dtype=dt) * sch.init_noise_sigma
+        for t in sch.timesteps:
+            li = sch.scale_model_input(torch.cat([lat] * 2), t)
+            down, mid = p.controlnet(li, t, encoder_hidden_states=pe, controlnet_cond=[torch.cat([c] * 2)], control_type=ctype,
+                                     control_type_idx=[CANNY], conditioning_scale=cscale, added_cond_kwargs=cond, return_dict=False)
+            eps = p.unet(torch.cat([li, torch.cat([m_lat] * 2), torch.cat([mlat] * 2)], 1), t, encoder_hidden_states=pe, added_cond_kwargs=cond,
+                         down_block_additional_residuals=down, mid_block_additional_residual=mid, return_dict=False)[0]
+            eu, ec = eps.chunk(2)
+            lat = sch.step(eu + guidance * (ec - eu), t, lat, return_dict=False)[0]
+        out = p.vae.decode(lat / sf, return_dict=False)[0]
+        out = ((out[0].float().permute(1, 2, 0) + 1) * 127.5).clamp(0, 255).byte().cpu().numpy()
+        return out, info
+
+    def check(self, filled, hole, real=None):
+        """(ok, reason): no object drawn into the hole, no invented high-frequency detail"""
+        g = cv2.cvtColor(filled, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        hp = np.abs(g - cv2.GaussianBlur(g, (0, 0), 2))
+        ring = cv2.dilate(hole.astype(np.uint8), np.ones((41, 41), np.uint8)).astype(bool) & ~hole
+        if real is not None:                            # the ring is photo texels only, not light carried off the plane
+            ring &= real
+        if ring.sum() > 500 and hole.sum() > 500:
+            r = hp[hole].mean() / max(hp[ring].mean(), 0.5)
+            if r > 2.5:
+                return False, f'detail {r:.1f}x the ring'
+        # the fill must be the same surface: its hue/saturation spread like the seen ring's (a red rug on a wood floor is not)
+        if ring.sum() > 500 and hole.sum() > 500:
+            hsv = cv2.cvtColor(filled, cv2.COLOR_RGB2HSV)
+            h1 = cv2.calcHist([hsv[hole].reshape(-1, 1, 3)], [0, 1], None, [18, 8], [0, 180, 0, 256]).astype(np.float32)
+            h2 = cv2.calcHist([hsv[ring].reshape(-1, 1, 3)], [0, 1], None, [18, 8], [0, 180, 0, 256]).astype(np.float32)
+            bd = cv2.compareHist(h1 / h1.sum(), h2 / h2.sum(), cv2.HISTCMP_BHATTACHARYYA)
+            if bd > 0.45:
+                return False, f'colours unlike the ring ({bd:.2f})'
+        if self.sam is not None:
+            found = self.sam.segment_many(filled, OBJECT_WORDS, threshold=0.6)
+            for w, ms in found.items():
+                for m, sc in ms:
+                    # a "person" over half the window is SAM 3 reading a large plain surface, not a drawn object
+                    if (m & hole).sum() > 0.03 * hole.sum() and m.mean() < 0.5:
+                        return False, f'"{w}" drawn ({sc:.2f})'
+        return True, 'ok'
+
+    def fill(self, img, hole, px, cls, log, band_m=0.3, real=None):
+        """img HxWx3 uint8, hole HxW bool -> img with every hole pixel filled. A large hole is filled from its edge
+        inwards, a band (band_m) at a time: each window holds at most about half hole, as in training, and the inner
+        part waits as plain light (context, not hole) until the band before it is drawn."""
+        S = self.size                                   # one size for every window: the compiled UNet never recompiles
+        img = img.copy()
+        todo = hole.copy()
+        H, W = hole.shape
+        band_px = max(16, int(band_m / px))
+        k = 0
+        for rnd in range(12):
+            if not todo.any():
+                break
+            dist = cv2.distanceTransform((todo).astype(np.uint8), cv2.DIST_L2, 5)
+            band = todo & (dist <= band_px)
+            ctx = np.where(todo[..., None], smooth_fill(img, todo, known=~hole), img)   # inner part: light from seen pixels only
+            n, lab, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(band.astype(np.uint8), np.ones((15, 15), np.uint8)))
+            for c in np.argsort(-stats[1:, cv2.CC_STAT_AREA]) + 1:
+                x0, y0, w, h = stats[c, :4]
+                for wy in range(y0, max(y0 + 1, y0 + h - S // 4), max(1, (S * 3) // 4)):
+                    for wx in range(x0, max(x0 + 1, x0 + w - S // 4), max(1, (S * 3) // 4)):
+                        cy = min(max(wy + min(h, S) // 2, S // 2), H - S // 2) if H >= S else S // 2
+                        cx = min(max(wx + min(w, S) // 2, S // 2), W - S // 2) if W >= S else S // 2
+                        ys, xs = slice(cy - S // 2, cy + S - S // 2), slice(cx - S // 2, cx + S - S // 2)
+                        hw = (band & todo)[ys, xs]
+                        if hw.sum() < 64:
+                            continue
+                        rw = None if real is None else (real | (hole & ~todo))[ys, xs]   # photo texels + what is drawn already
+                        win = ctx[ys, xs]
+                        pad = (S - win.shape[0], S - win.shape[1])
+                        if pad != (0, 0):
+                            win = np.pad(win, ((0, pad[0]), (0, pad[1]), (0, 0)), mode='symmetric')
+                            hw = np.pad(hw, ((0, pad[0]), (0, pad[1])))
+                            rw = None if rw is None else np.pad(rw, ((0, pad[0]), (0, pad[1])))
+                        t0 = time.time()
+                        out, info = self._window(win, hw, px, cls, seed=k)
+                        out = colour_match(out, win, hw)
+                        ok, why = self.check(out, hw, rw)
+                        if not ok:
+                            out = smooth_fill(win, hw)
+                        f = cv2.GaussianBlur(hw.astype(np.float32), (0, 0), 2)[..., None]
+                        f = np.maximum(f, hw[..., None])
+                        res = (out * f + win * (1 - f)).astype(np.uint8)
+                        hh, ww = img[ys, xs].shape[:2]
+                        sel = hw[:hh, :ww]
+                        img[ys, xs][sel] = res[:hh, :ww][sel]
+                        ctx[ys, xs][sel] = res[:hh, :ww][sel]
+                        todo[ys, xs] &= ~sel
+                        log.append(dict(window=[int(ys.start), int(xs.start), int(S)], round=rnd, hole_px=int(hw.sum()), control=info, ok=ok,
+                                        why=why, sec=round(time.time() - t0, 1)))
+                        k += 1
+            band &= todo
+            if band.any():                              # a band no window took (specks): the light continued
+                img = np.where(band[..., None], smooth_fill(img, band, known=~todo), img)
+                todo &= ~band
+        if todo.any():
+            img = np.where(todo[..., None], smooth_fill(img, todo), img)
+            log.append(dict(window=None, hole_px=int(todo.sum()), control='', ok=True, why='left after the bands: light continued', sec=0))
+        return img
+def merge_lora(unet, path, scale=1.0):
+    """train_fill_lora.py saves the peft state dict (<module>.lora_A.weight / lora_B.weight, alpha = rank): each target
+    linear takes W += scale * B @ A. Returns how many layers changed (0 means the keys did not match: an error)."""
+    from safetensors.torch import load_file
+    sd = load_file(str(path))
+    mods = dict(unet.named_modules())
+    n = 0
+    for k, A in sd.items():
+        if '.lora_A.' not in k:
+            continue
+        name = k.split('.lora_A.')[0]
+        B = sd[k.replace('.lora_A.', '.lora_B.')]
+        name = name[len('base_model.model.'):] if name.startswith('base_model.model.') else name
+        m = mods.get(name)
+        if m is None or not hasattr(m, 'weight'):
+            continue
+        with torch.no_grad():
+            m.weight += (scale * (B.float().to(m.weight.device) @ A.float().to(m.weight.device))).to(m.weight.dtype)
+        n += 1
+    if n == 0:
+        raise RuntimeError(f'{path}: no LoRA layer matched the UNet')
+    print(f'LoRA {Path(path).name}: {n} layers merged', flush=True)
+    return n
+def colour_match(out, img, hole):
+    """the generator's colour drift removed: its ring matched to the photo's ring (mean and spread per channel)"""
+    ring = cv2.dilate(hole.astype(np.uint8), np.ones((31, 31), np.uint8)).astype(bool) & ~hole
+    if ring.sum() < 100:
+        return out
+    o, i = out.astype(np.float32), img.astype(np.float32)
+    mo, so = o[ring].mean(0), o[ring].std(0) + 1e-3
+    mi, si = i[ring].mean(0), i[ring].std(0) + 1e-3
+    return np.clip((o - mo) / so * si + mi, 0, 255).astype(np.uint8)
+def main_fill_model():
+    ap = argparse.ArgumentParser(); ap.add_argument('jobs'); ap.add_argument('--lora', default='')
+    ap.add_argument('--steps', type=int, default=30); ap.add_argument('--check', type=int, default=1)
+    ap.add_argument('--px-fill', type=float, default=0.002, help='m/px the fill runs at (the LoRA\'s training scale)')
+    a = ap.parse_args()
+    d = Path(a.jobs)
+    jobs = sorted(d.glob('job_*.npz'))
+    t0 = time.time()
+    # save points: one plane's fill by the content of its job + the model + the settings + this code; a repeated or
+    # resumed fill takes a plane it already did from cow_store/fill and loads the model only when a plane is new
+    import hashlib, shutil
+    CK = d.parent / 'cow_store' / 'fill'; CK.mkdir(parents=True, exist_ok=True)
+    lp = Path(a.lora) if a.lora else None
+    base = hashlib.sha256(b''.join((Path(__file__).parent / n).read_bytes() for n in ('fill_gen.py', 'util.py'))
+                          + f'{a.steps}:{a.check}:{a.px_fill}:{lp}:{lp.stat().st_size if lp else 0}:{int(lp.stat().st_mtime) if lp else 0}'.encode())
+    model = None
+    for j in jobs:
+        tag = j.stem.split('_', 1)[1]
+        key = base.copy(); key.update(j.read_bytes()); key = key.hexdigest()[:24]
+        if (CK / f'{key}.png').exists() and (CK / f'{key}.json').exists():
+            shutil.copyfile(CK / f'{key}.png', d / f'out_{tag}.png'); shutil.copyfile(CK / f'{key}.json', d / f'out_{tag}.json')
+            print(f'{j.name}: from the save point', flush=True)
+            continue
+        if model is None:
+            model = FillModel(a.lora, steps=a.steps, check=bool(a.check))
+            print(f'fill model loaded  {time.time() - t0:.0f}s', flush=True)
+        z = np.load(j)
+        log = []
+        img, hole, px = z['image'], z['hole'].astype(bool), float(z['px'])
+        plane = z['plane'].astype(bool) if 'plane' in z else np.ones_like(hole)
+        # off the plane (its bounding box, door cut-outs): not context - the plane's own light carried there
+        img = np.where((~plane)[..., None], smooth_fill(img, ~plane, known=plane & ~hole), img)
+        real = plane & ~hole                               # photo texels: the check's reference ring
+        H0, W0 = hole.shape
+        s = px / a.px_fill                                 # the LoRA learnt 1-3 mm/px: fill at 2 mm
+        if abs(s - 1) > 0.05:
+            img = cv2.resize(img, (int(W0 * s), int(H0 * s)), interpolation=cv2.INTER_CUBIC)
+            hole = cv2.resize(hole.astype(np.uint8), (int(W0 * s), int(H0 * s)), interpolation=cv2.INTER_NEAREST) > 0
+            real = cv2.resize(real.astype(np.uint8), (int(W0 * s), int(H0 * s)), interpolation=cv2.INTER_NEAREST) > 0
+        out = model.fill(img, hole, a.px_fill if abs(s - 1) > 0.05 else px, str(z['cls']), log, real=real)
+        if out.shape[:2] != (H0, W0):
+            out = cv2.resize(out, (W0, H0), interpolation=cv2.INTER_AREA)
+        cv2.imwrite(str(d / f'out_{tag}.png'), cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
+        (d / f'out_{tag}.json').write_text(json.dumps(log))
+        shutil.copyfile(d / f'out_{tag}.json', CK / f'{key}.json.tmp'); shutil.copyfile(d / f'out_{tag}.png', CK / f'{key}.png')
+        os.replace(CK / f'{key}.json.tmp', CK / f'{key}.json')         # the json last: a save point is whole or absent
+        bad = sum(not w['ok'] for w in log)
+        print(f'{j.name}: {len(log)} windows, {bad} fell back {[w["why"] for w in log if not w["ok"]]}  {time.time() - t0:.0f}s', flush=True)
+    if model is not None and model.sam is not None:
+        print('sam3', model.sam.stats, flush=True)
+
+
+COMMANDS = {'sd_inpaint_helper': main_sd_inpaint_helper, 'train_fill_lora': main_train_fill_lora, 'fill_model': main_fill_model}
 
 
 def main():
