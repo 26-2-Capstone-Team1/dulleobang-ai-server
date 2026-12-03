@@ -3,6 +3,7 @@ texture atlases, glass and fill helpers, fixture shapes, photo selection and the
 """
 from pathlib import Path
 import collections
+import hashlib
 import json
 import os
 import struct
@@ -323,6 +324,20 @@ def write_glb_multi(path, parts, mime='image/png'):
     with open(path, 'wb') as s:
         s.write(struct.pack('<III', 0x46546C67, 2, 12 + 8 + len(text) + 8 + len(data)) + struct.pack('<II', len(text), 0x4E4F534A)
                 + text + struct.pack('<II', len(data), 0x004E4942) + data)
+
+
+WEB = Path(ART + '/web/pointmesh')
+CT = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
+NC = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT4': 16}
+EXT = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/ktx2': 'ktx2'}
+def put(store, data, mime):
+    """the atlas once: its content hash names it; an atlas already there is shared, not written again"""
+    h = hashlib.sha256(data).hexdigest()[:32]
+    p = Path(store) / f'{h}.{EXT.get(mime, "bin")}'
+    if not p.exists():
+        tmp = p.with_suffix(p.suffix + '.tmp')
+        tmp.write_bytes(data); tmp.rename(p)
+    return h
 
 
 def glass_share(capture, M, dims, every=4):
