@@ -741,7 +741,133 @@ def main_texture_bake():
     print(f'wrote {out}  {out.stat().st_size / 2 ** 20:.0f} MB  {time.time() - t0:.0f}s')
 
 
-COMMANDS = {'render_eval': main_render_eval, 'floor_mosaic': main_floor_mosaic, 'texture_bake': main_texture_bake}
+SCENES = Path(ART + '/scenes')
+def photo_affine(capture, depth, kp_width=1920.0, min_obs=30, log=print):
+    """-> (a [N], b [N], n_obs [N], err_before [N], err_after [N]): d' = a d + b per photo"""
+    class _A: pass
+    a = _A(); a.capture, a.depth, a.kp_width, a.min_obs = capture, depth, kp_width, min_obs
+    t0 = time.time()
+    B = SCENES / f'{a.capture}_960_rgbd'
+    cap = B / 'capture'
+    z = np.load(B / 'refine' / 'refined_drop.npz')
+    c2w, K = z['c2w'], z['K']
+    N = len(c2w)
+    sp = np.load(B / 'refine' / 'superpoint.npz', allow_pickle=True)
+    mt = np.load(B / 'refine' / 'matches.npz', allow_pickle=True)
+    kps = [np.asarray(k, np.float64) * (960.0 / a.kp_width) for k in sp['kps']]          # to the 960 x 720 the poses use
+    # two-view points: every match of every BA pair triangulated from its two photos (no track chaining: one wrong
+    # match cannot glue different points together); kept when both reproject within 1 px and the rays meet at >= 3 deg
+    pi_, pj_, ui_, uj_ = [], [], [], []
+    for (i, j), m in zip(mt['pairs'], mt['matches']):
+        if m is None or len(m) == 0:
+            continue
+        m = np.asarray(m)
+        pi_.append(np.full(len(m), i)); pj_.append(np.full(len(m), j)); ui_.append(kps[i][m[:, 0]]); uj_.append(kps[j][m[:, 1]])
+    pi_, pj_, ui_, uj_ = (np.concatenate(x) for x in (pi_, pj_, ui_, uj_))
+    log(f'{len(pi_):,} matches over {len(mt["pairs"]):,} pairs  {time.time() - t0:.0f}s', flush=True)
+    dev = 'cuda'
+    Kt = torch.tensor(K, dtype=torch.float64, device=dev); C2W = torch.tensor(c2w, dtype=torch.float64, device=dev); W2C = torch.linalg.inv(C2W)
+    keep_i, keep_j, zi_all, zj_all = [], [], [], []
+    for s0 in range(0, len(pi_), 4_000_000):
+        sl = slice(s0, s0 + 4_000_000)
+        a_ = torch.tensor(pi_[sl], device=dev); b_ = torch.tensor(pj_[sl], device=dev)
+        ua = torch.tensor(ui_[sl], device=dev); ub = torch.tensor(uj_[sl], device=dev)
+        def ray(p, u):
+            dc = torch.stack([(u[:, 0] - Kt[p, 0, 2]) / Kt[p, 0, 0], (u[:, 1] - Kt[p, 1, 2]) / Kt[p, 1, 1], torch.ones_like(u[:, 0])], 1)
+            return C2W[p, :3, 3], torch.nn.functional.normalize((C2W[p, :3, :3] @ dc[..., None])[..., 0], dim=1)
+        oa, da = ray(a_, ua); ob, db = ray(b_, ub)
+        # closest points of the two rays
+        w0 = oa - ob; aa = (da * da).sum(1); bb = (da * db).sum(1); cc = (db * db).sum(1); dd = (da * w0).sum(1); ee = (db * w0).sum(1)
+        den = (aa * cc - bb * bb).clamp_min(1e-12)
+        sa = (bb * ee - cc * dd) / den; sb = (aa * ee - bb * dd) / den
+        X = 0.5 * ((oa + sa[:, None] * da) + (ob + sb[:, None] * db))
+        ang = torch.rad2deg(torch.acos((da * db).sum(1).clamp(-1, 1)))
+        def reproj(p, u):
+            Xc = (W2C[p, :3, :3] @ X[..., None])[..., 0] + W2C[p, :3, 3]
+            pr = torch.stack([Kt[p, 0, 0] * Xc[:, 0] / Xc[:, 2] + Kt[p, 0, 2], Kt[p, 1, 1] * Xc[:, 1] / Xc[:, 2] + Kt[p, 1, 2]], 1)
+            return (pr - u).norm(dim=1), Xc[:, 2]
+        ea, za = reproj(a_, ua); eb_, zb = reproj(b_, ub)
+        ok = (ea < 1.0) & (eb_ < 1.0) & (ang > 3.0) & (za > 0.2) & (zb > 0.2) & (za < 8) & (zb < 8)
+        keep_i.append(np.nonzero(ok.cpu().numpy())[0] + s0); zi_all.append(za[ok].cpu().numpy()); zj_all.append(zb[ok].cpu().numpy())
+    ki = np.concatenate(keep_i)
+    log(f'two-view points kept: {len(ki):,} ({len(ki) / len(pi_):.1%})  {time.time() - t0:.0f}s', flush=True)
+    ph = np.r_[pi_[ki], pj_[ki]]; uv = np.r_[ui_[ki], uj_[ki]]; ztrue = np.r_[np.concatenate(zi_all), np.concatenate(zj_all)]
+    good = None
+    # the measured depth at each kept observation (the photo's own depth map, sampled at its feature)
+    ph_k, uv_k, z_true = ph, uv, ztrue
+    order = np.argsort(ph_k, kind='stable')                 # by photo: each photo's observations are one slice
+    ph_k, uv_k, z_true = ph_k[order], uv_k[order], z_true[order]
+    meas = np.full(len(ph_k), np.nan)
+    rows = json.loads((cap / 'frames.json').read_text())
+    bounds = np.searchsorted(ph_k, np.arange(N + 1))
+    for p in range(N):
+        s0, s1 = bounds[p], bounds[p + 1]
+        if s1 == s0:
+            continue
+        f_ = cap / a.depth / f'{Path(rows[p]["rgb"]).stem}.png'
+        if not f_.exists():
+            continue
+        dm = cv2.imread(str(f_), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+        sc = dm.shape[1] / 960.0
+        xi = np.clip((uv_k[s0:s1, 0] * sc).astype(int), 0, dm.shape[1] - 1); yi = np.clip((uv_k[s0:s1, 1] * sc).astype(int), 0, dm.shape[0] - 1)
+        v_ = dm[yi, xi]
+        meas[s0:s1] = np.where(v_ > 0.1, v_, np.nan)
+    ok = np.isfinite(meas)
+    ph_k, z_true, meas = ph_k[ok], z_true[ok], meas[ok]
+    log(f'{len(meas):,} observations with a depth to compare  {time.time() - t0:.0f}s', flush=True)
+    # per-photo d' = a d + b, Huber IRLS (2x2 normal equations per photo, all photos at once)
+    pt = torch.tensor(ph_k, device=dev); dt = torch.tensor(meas, device=dev, dtype=torch.float64); zt = torch.tensor(z_true, device=dev, dtype=torch.float64)
+    av = torch.ones(N, device=dev, dtype=torch.float64); bv = torch.zeros(N, device=dev, dtype=torch.float64)
+    lam = 50.0                                                          # prior: a = 1, b = 0, worth lam observations
+
+    def irls(av, bv):
+        r = av[pt] * dt + bv[pt] - zt
+        w = torch.clamp(0.02 / r.abs().clamp_min(1e-6), max=1.0)        # Huber, 2 cm
+        S = lambda x: torch.zeros(N, device=dev, dtype=torch.float64).index_add_(0, pt, x)
+        sw, sd, sdd, sz, sdz = S(w) + lam, S(w * dt), S(w * dt * dt) + lam, S(w * zt), S(w * dt * zt) + lam
+        det = sdd * sw - sd * sd
+        return (sdz * sw - sd * sz) / det, (sdd * sz - sd * sdz) / det
+    for _ in range(10):
+        av, bv = irls(av, bv)
+    n_obs = torch.bincount(pt, minlength=N)
+    few = n_obs < a.min_obs
+    av = torch.where(few, torch.ones_like(av), av.clamp(0.85, 1.15))
+    # the offset refitted for the (possibly clamped) scale: weighted mean of z - a d
+    r = av[pt] * dt - zt; w = torch.clamp(0.02 / r.abs().clamp_min(1e-6), max=1.0)
+    S = lambda x: torch.zeros(N, device=dev, dtype=torch.float64).index_add_(0, pt, x)
+    bv = torch.where(few, torch.zeros_like(bv), (S(w * (zt - av[pt] * dt)) / S(w).clamp_min(1e-9)).clamp(-0.2, 0.2))
+    rb = (dt - zt).abs(); ra = (av[pt] * dt + bv[pt] - zt).abs()
+    med = lambda r: torch.zeros(N, device=dev, dtype=torch.float64).index_add_(0, pt, r) / n_obs.clamp_min(1)
+    eb, ea = med(rb).cpu().numpy(), med(ra).cpu().numpy()
+    has = n_obs.cpu().numpy() >= a.min_obs
+    log(f'{int(has.sum())} of {N} photos corrected: mean |depth - geometry| per photo {np.mean(eb[has]) * 100:.2f} -> {np.mean(ea[has]) * 100:.2f} cm; '
+          f'photos off > 3 cm {int((eb[has] > 0.03).sum())} -> {int((ea[has] > 0.03).sum())}; '
+          f'offset b p5/p50/p95 {np.percentile(bv.cpu().numpy()[has], [5, 50, 95]).round(3).tolist()} m, scale a p5/p95 {np.percentile(av.cpu().numpy()[has], [5, 95]).round(3).tolist()}  {time.time() - t0:.0f}s', flush=True)
+    return av.cpu().numpy(), bv.cpu().numpy(), n_obs.cpu().numpy(), eb, ea, rows, N, cap
+def main_depth_ba():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True); ap.add_argument('--depth', default='depth_pdh'); ap.add_argument('--out', default='depth_pdhba')
+    ap.add_argument('--min-obs', type=int, default=30); ap.add_argument('--kp-width', type=float, default=1920.0)   # refine_poses saves keypoints in 1920x1440 pixels
+    a = ap.parse_args()
+    t0 = time.time()
+    A_, B_, n_obs, eb, ea, rows, N, cap = photo_affine(a.capture, a.depth, a.kp_width, a.min_obs)
+    # write the corrected maps
+    out = cap / a.out; oc = cap / (a.out + '_conf'); out.mkdir(exist_ok=True); oc.mkdir(exist_ok=True)
+    for k in range(N):
+        name = Path(rows[k]['rgb']).stem
+        f_ = cap / a.depth / f'{name}.png'
+        if not f_.exists():
+            continue
+        dm = cv2.imread(str(f_), cv2.IMREAD_UNCHANGED).astype(np.float32) / 1000
+        cv2.imwrite(str(out / f'{name}.png'), np.where(dm > 0, np.clip((A_[k] * dm + B_[k]) * 1000, 0, 65535), 0).astype(np.uint16))
+        cf = cap / (a.depth + '_conf') / f'{name}.png'
+        if cf.exists():
+            cv2.imwrite(str(oc / f'{name}.png'), cv2.imread(str(cf), cv2.IMREAD_UNCHANGED))
+    (cap / f'{a.out}.json').write_text(json.dumps([dict(frame=k, a=float(A_[k]), b=float(B_[k]), n=int(n_obs[k]), err_before=float(eb[k]), err_after=float(ea[k])) for k in range(N)]))
+    print(f'wrote {out}  {time.time() - t0:.0f}s')
+
+
+COMMANDS = {'render_eval': main_render_eval, 'floor_mosaic': main_floor_mosaic, 'texture_bake': main_texture_bake, 'depth_ba': main_depth_ba}
 
 
 def main():
