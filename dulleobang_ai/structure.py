@@ -11,6 +11,7 @@ import os
 import sys
 import time
 
+from PIL import Image
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull
@@ -146,6 +147,52 @@ def main_glb_floating():
         parts.append((v[used], inv.reshape(-1, 3), uv[used], png.tobytes()))
     write_glb_multi(W / a.out, parts)
     print(f'{int(drop_c.sum()):,} floating pieces, {int(drop.sum()):,} faces ({ar[drop].sum():.2f} m2) dropped -> {a.out}')
+
+
+SCENES = Path(ART + '/scenes')
+def main_door_rule():
+    ap = argparse.ArgumentParser(); ap.add_argument('--capture', required=True); ap.add_argument('--out', required=True)
+    ap.add_argument('--min-behind', type=int, default=15, help='photos behind the door to call the space beyond scanned')
+    a = ap.parse_args()
+    B = SCENES / f'{a.capture}_960_rgbd'
+    z = np.load(B / 'refine' / 'refined_drop.npz')
+    c2w, K = z['c2w'], z['K']
+    rows = json.loads((B / 'capture' / 'frames.json').read_text())
+    rp = json.loads((Path(json.loads((B / 'scene.json').read_text())['source']) / 'roomplan.json').read_text())
+    A = np.eye(4); A[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]               # ARKit y-up -> the room's z-up
+    cam = c2w[:, :3, 3]
+    res = []
+    for i, d in enumerate(rp.get('doors', [])):
+        M = A @ np.array(d['transform']).reshape(4, 4).T
+        w, h = d['dimensions'][:2]
+        ctr, ex, nz = M[:3, 3], M[:3, 0], M[:3, 2]                            # width axis, plane normal (RoomPlan z)
+        rel = cam - ctr
+        lat, dep = rel @ ex, rel @ nz
+        # which side is the room: where most photos were taken
+        side = 1.0 if (dep > 0).sum() >= (dep < 0).sum() else -1.0
+        behind = int(((dep * side < -0.3) & (dep * side > -5.0) & (np.abs(lat) < w / 2 + 1.0)).sum())
+        # captured closed: photos in front of it, looking at its middle, see LiDAR on its plane
+        votes = []
+        for k in np.nonzero((dep * side > 0.5) & (dep * side < 4.5) & (np.abs(lat) < w / 2 + 1.5))[0][::3]:
+            q = np.linalg.inv(c2w[k]) @ np.r_[ctr, 1]
+            if q[2] < 0.3:
+                continue
+            u = K[k][0, 0] * q[0] / q[2] + K[k][0, 2]; v = K[k][1, 1] * q[1] / q[2] + K[k][1, 2]
+            if not (40 < u < 920 and 40 < v < 680):
+                continue
+            dm = np.asarray(Image.open(B / 'capture' / rows[k]['depth'])).astype(np.float32) / 1000
+            sx = dm.shape[1] / 960.0
+            patch = dm[max(0, int(v * sx) - 2):int(v * sx) + 3, max(0, int(u * sx) - 2):int(u * sx) + 3]
+            patch = patch[patch > 0.2]
+            if len(patch):
+                votes.append(abs(float(np.median(patch)) - q[2]) < 0.08)
+        closed = float(np.mean(votes)) if votes else 0.0
+        connected = behind >= a.min_behind
+        res.append(dict(index=i, connected=connected, photos_behind=behind, closed_share=round(closed, 2), views=len(votes),
+                        openable=bool(connected and closed >= 0.6 and len(votes) >= 5), size=[round(w, 2), round(h, 2)],
+                        centre=ctr.round(3).tolist()))
+        print(f"door {i}: {behind} photos behind, closed in {closed:.0%} of {len(votes)} views -> {'openable' if res[-1]['openable'] else 'closed'}")
+    Path(a.out).write_text(json.dumps(res, indent=1))
 
 
 HERE = Path(__file__).resolve().parent
@@ -659,7 +706,7 @@ def main_demagenta():
     write_glb_multi(sys.argv[2], parts, mime='image/jpeg'); print(f'{tot:,} magenta texels filled -> {sys.argv[2]}')
 
 
-COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'collision_export': main_collision_export, 'wall_backing': main_wall_backing, 'demagenta': main_demagenta}
+COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_rule': main_door_rule, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'collision_export': main_collision_export, 'wall_backing': main_wall_backing, 'demagenta': main_demagenta}
 
 
 def main():
