@@ -219,7 +219,70 @@ def main_shell_fill():
     print(f'wrote {a.out}: {len(of)} triangles ({int(add.sum())} added in floor holes)  {time.time() - t0:.0f}s')
 
 
-COMMANDS = {'shell_fill': main_shell_fill}
+def main_wall_holes():
+    ap = argparse.ArgumentParser(); ap.add_argument('--capture', required=True); ap.add_argument('--mesh', required=True); ap.add_argument('--out', required=True)
+    ap.add_argument('--cell', type=float, default=0.04); ap.add_argument('--band', type=float, default=0.20); ap.add_argument('--max-hole', type=float, default=6.0)
+    ap.add_argument('--see-through', type=int, default=1, help='1: a hole cell the LiDAR saw past (surface 15 cm - 3 m beyond) stays open '
+                    '(clear glass RoomPlan called wall); 0: off - a wall with a scanned room behind it reads as see-through everywhere')
+    a = ap.parse_args()
+    W = Path(ART + '/web/pointmesh') / a.capture
+    rp = json.loads((Path(json.loads((Path(ART + '/scenes') / f'{a.capture}_960_rgbd/scene.json').read_text())['source']) / 'roomplan.json').read_text())
+    v, f, c = read_glb(W / a.mesh); v = np.asarray(v, np.float64); f = np.asarray(f, np.int64); c = np.asarray(c, np.float64)
+    tree = cKDTree(v); cen_room = v.mean(0); newv, newf, total = [], [], 0.0; nb = len(v)
+    fc = v[f].mean(1); fnv = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]); fnv /= np.maximum(np.linalg.norm(fnv, axis=1, keepdims=True), 1e-12)
+    opens = [(np.linalg.inv(np.array(o['transform']).reshape(4, 4).T), o['dimensions']) for k in ('doors', 'windows', 'openings') for o in rp.get(k, [])]
+    for wi, o in enumerate(rp['walls']):
+        M = np.array(o['transform']).reshape(4, 4).T; w_, h_ = o['dimensions'][:2]
+        ex = np.array([M[0, 0], -M[2, 0], M[1, 0]]); ey = np.array([M[0, 1], -M[2, 1], M[1, 1]]); n = np.array([M[0, 2], -M[2, 2], M[1, 2]])
+        org = np.array([M[0, 3], -M[2, 3], M[1, 3]])
+        if (cen_room - org) @ n < 0: n = -n                                   # n points into the room
+        rel = fc - org; lu, lv, ld = rel @ ex, rel @ ey, rel @ n                # faces parallel to the wall count as wall surface,
+        sel = (np.abs(lu) < w_ / 2) & (np.abs(lv) < h_ / 2) & (np.abs(ld) < a.band) & (np.abs(fnv @ n) > 0.8)   # not furniture remnants
+        if sel.sum() < 200: continue
+        depth = float(np.median(ld[sel]))                                    # the measured surface's offset from the RoomPlan plane
+        nu, nv = int(np.ceil(w_ / a.cell)), int(np.ceil(h_ / a.cell))
+        occ = np.zeros((nv, nu), np.uint8)
+        iu = np.clip(((lu[sel] + w_ / 2) / a.cell).astype(int), 0, nu - 1); iv = np.clip(((lv[sel] + h_ / 2) / a.cell).astype(int), 0, nv - 1)
+        occ[iv, iu] = 1
+        occ = cv2.morphologyEx(occ, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        gu, gv = np.meshgrid((np.arange(nu) + 0.5) * a.cell - w_ / 2, (np.arange(nv) + 0.5) * a.cell - h_ / 2)
+        P = org + gu[..., None] * ex + gv[..., None] * ey + depth * n         # cell centres on the measured surface
+        hole = occ == 0
+        Pa = np.c_[P.reshape(-1, 3)[:, 0], P.reshape(-1, 3)[:, 2], -P.reshape(-1, 3)[:, 1], np.ones(nu * nv)]   # world -> ARKit
+        for Mo, dim in opens:
+            lo = Pa @ Mo.T
+            hole &= ~((np.abs(lo[:, 0]) < dim[0] / 2 + 0.03) & (np.abs(lo[:, 1]) < dim[1] / 2 + 0.03) & (np.abs(lo[:, 2]) < 0.3)).reshape(nv, nu)
+        if not hole.any(): continue
+        Pf = P.reshape(-1, 3); beyond = np.zeros(len(Pf), bool); hf = hole.ravel()
+        for t in (np.arange(0.15, 3.0, 0.1) if a.see_through else []):        # LiDAR looked past it: not a wall there
+            beyond |= hf & (tree.query(Pf - t * n, k=1, workers=8)[0] < 0.05)
+        hole &= ~beyond.reshape(nv, nu)
+        # the wall's measured extent: rows / columns where the scan has this wall at all (RoomPlan's rectangle can run past
+        # the real ceiling or corner); only holes inside it are holes
+        rows = np.flatnonzero(occ.sum(1) > 0.2 * occ.shape[1]); cols = np.flatnonzero(occ.sum(0) > 0.2 * occ.shape[0])
+        if not len(rows) or not len(cols): continue
+        inside = np.zeros_like(hole); inside[rows.min():rows.max() + 1, cols.min():cols.max() + 1] = True
+        hole &= inside
+        nl, lab, st, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8), 4)
+        keep = np.zeros_like(hole)
+        for k in range(1, nl):
+            if st[k][4] * a.cell ** 2 <= a.max_hole:
+                keep |= lab == k
+        if not keep.any(): continue
+        ys, xs = np.nonzero(keep)
+        for y_, x_ in zip(ys, xs):
+            u0, u1 = x_ * a.cell - w_ / 2, (x_ + 1) * a.cell - w_ / 2; v0, v1 = y_ * a.cell - h_ / 2, (y_ + 1) * a.cell - h_ / 2
+            q = [org + u * ex + vv * ey + depth * n for u, vv in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))]
+            b = nb + len(newv); newv += q; newf += [[b, b + 1, b + 2], [b, b + 2, b + 3]]
+        m2 = keep.sum() * a.cell ** 2; total += m2
+        print(f'wall_{wi}: surface {depth * 100:+.1f} cm off RoomPlan, {m2:.2f} m2 of holes filled', flush=True)
+    if newv:
+        nv_ = np.array(newv); col = np.full((len(nv_), 3), 180.0)
+        v = np.vstack([v, nv_]); f = np.vstack([f, np.array(newf)]); c = np.vstack([c[:, :3], col])
+    write_glb(W / a.out, v, f, c); print(f'{total:.2f} m2 of wall holes filled at the measured depth -> {a.out}')
+
+
+COMMANDS = {'shell_fill': main_shell_fill, 'wall_holes': main_wall_holes}
 
 
 def main():
