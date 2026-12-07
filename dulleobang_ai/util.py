@@ -5,6 +5,7 @@ from pathlib import Path
 import collections
 import hashlib
 import json
+import mmap
 import os
 import struct
 import sys
@@ -330,6 +331,50 @@ WEB = Path(ART + '/web/pointmesh')
 CT = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}
 NC = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT4': 16}
 EXT = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/ktx2': 'ktx2'}
+def _glb(path):
+    """-> (json doc, binary chunk as a memoryview over an mmap of the file)"""
+    fh = open(path, 'rb')
+    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+    magic, _, _ = struct.unpack_from('<III', mm, 0)
+    assert magic == 0x46546C67, f'{path}: not a GLB'
+    jl, _ = struct.unpack_from('<II', mm, 12)
+    doc = json.loads(bytes(mm[20:20 + jl]))
+    off = 20 + jl
+    binv = memoryview(mm)[off + 8: off + 8 + struct.unpack_from('<I', mm, off)[0]] if off < len(mm) else memoryview(b'')
+    return doc, binv
+def _accessor(doc, binv, i):
+    a = doc['accessors'][i]
+    dt = np.dtype(CT[a['componentType']]); n = NC[a['type']]
+    bv = doc['bufferViews'][a['bufferView']]
+    off = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+    stride = bv.get('byteStride', 0) or dt.itemsize * n
+    if stride == dt.itemsize * n:
+        x = np.frombuffer(binv, dt, a['count'] * n, off).reshape(a['count'], n)
+    else:
+        x = np.lib.stride_tricks.as_strided(np.frombuffer(binv, np.uint8, len(binv) - off, off).view(dt),
+                                            (a['count'], n), (stride, dt.itemsize))
+    if a.get('normalized'):
+        x = x.astype(np.float32) / np.iinfo(dt).max
+    return np.array(x)
+def _node_mat(nd):
+    if 'matrix' in nd:
+        return np.array(nd['matrix'], np.float64).reshape(4, 4).T
+    M = np.eye(4)
+    if 'scale' in nd:
+        M = np.diag(list(nd['scale']) + [1.0]) @ M
+    if 'rotation' in nd:
+        x, y, z, w = nd['rotation']
+        R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+        Rm = np.eye(4); Rm[:3, :3] = R; M = Rm @ M
+    if 'translation' in nd:
+        Tm = np.eye(4); Tm[:3, 3] = nd['translation']; M = Tm @ M
+    return M
+def store_dir(capture):
+    d = WEB / capture / 'cow_store'
+    d.mkdir(exist_ok=True)
+    return d
 def put(store, data, mime):
     """the atlas once: its content hash names it; an atlas already there is shared, not written again"""
     h = hashlib.sha256(data).hexdigest()[:32]
@@ -338,6 +383,114 @@ def put(store, data, mime):
         tmp = p.with_suffix(p.suffix + '.tmp')
         tmp.write_bytes(data); tmp.rename(p)
     return h
+def read_parts(path, store):
+    """every textured primitive of a GLB -> (v world float32, f int64, uv float32 as in glTF, atlas hash, mime);
+    primitives without a texture are skipped (counted in the second return value)"""
+    doc, binv = _glb(path)
+    parts, skipped, img_hash = [], 0, {}
+
+    def image(ti):
+        src = doc['textures'][ti]['source']
+        if src not in img_hash:
+            im = doc['images'][src]
+            if 'bufferView' in im:
+                bv = doc['bufferViews'][im['bufferView']]
+                data = bytes(binv[bv.get('byteOffset', 0): bv.get('byteOffset', 0) + bv['byteLength']])
+            else:
+                data = (Path(path).parent / im['uri']).read_bytes()
+            mime = im.get('mimeType', 'image/png')
+            img_hash[src] = (put(store, data, mime), mime)
+        return img_hash[src]
+
+    def walk(ni, M):
+        nonlocal skipped
+        nd = doc['nodes'][ni]
+        M = M @ _node_mat(nd)
+        if 'mesh' in nd:
+            for pr in doc['meshes'][nd['mesh']]['primitives']:
+                mat = doc['materials'][pr['material']] if 'material' in pr else {}
+                tex = mat.get('pbrMetallicRoughness', {}).get('baseColorTexture')
+                if tex is None or 'TEXCOORD_0' not in pr['attributes'] or pr.get('mode', 4) != 4:
+                    skipped += 1
+                    continue
+                v = _accessor(doc, binv, pr['attributes']['POSITION']).astype(np.float64)
+                v = (v @ M[:3, :3].T + M[:3, 3]).astype(np.float32)
+                uv = _accessor(doc, binv, pr['attributes']['TEXCOORD_0']).astype(np.float32)
+                f = (_accessor(doc, binv, pr['indices']).reshape(-1, 3) if 'indices' in pr
+                     else np.arange(len(v)).reshape(-1, 3)).astype(np.int64)
+                h, mime = image(tex['index'])
+                parts.append((v, f, uv, h, mime))
+        for c in nd.get('children', []):
+            walk(c, M)
+    for ni in doc['scenes'][doc.get('scene', 0)]['nodes']:
+        walk(ni, np.eye(4))
+    return parts, skipped
+def triangles_of(path, store=None):
+    """every triangle of a GLB as (N, 3, 3) float64 world coordinates, textured or not (an untextured shell before the
+    bake as well as a baked room version)"""
+    import trimesh
+    scene = trimesh.load(path, force='scene', process=False)
+    tris = [g.vertices[g.faces] @ scene.graph.get(n)[0][:3, :3].T + scene.graph.get(n)[0][:3, 3]
+            for n in scene.graph.nodes_geometry for g in [scene.geometry[scene.graph[n][1]]] if hasattr(g, 'faces') and len(g.faces)]
+    return np.concatenate(tris).astype(np.float64) if tris else np.zeros((0, 3, 3))
+def write_version(stem, parts, store, extras=None, pack=True, gltf=True):
+    """stem: path without suffix. One primitive per part; parts sharing an atlas share one image / texture."""
+    stem = Path(stem); store = Path(store)
+    blobs, views, accessors, prims, mats, texs, imgs, by_hash = [], [], [], [], [], [], [], {}
+
+    def add(b, target=None):
+        off = sum(len(x) for x in blobs)
+        blobs.append(b + b'\0' * (-len(b) % 4))
+        views.append(dict(buffer=0, byteOffset=off, byteLength=len(b), **({'target': target} if target else {})))
+        return len(views) - 1
+    for v, f, uv, h, mime in parts:
+        if len(f) == 0:
+            continue
+        v = np.ascontiguousarray(v, '<f4'); uv = np.ascontiguousarray(uv, '<f4'); f = np.ascontiguousarray(f, '<u4')
+        a0 = len(accessors)
+        accessors.append(dict(bufferView=add(v.tobytes(), 34962), componentType=5126, count=len(v), type='VEC3',
+                              min=v.min(0).tolist(), max=v.max(0).tolist()))
+        accessors.append(dict(bufferView=add(uv.tobytes(), 34962), componentType=5126, count=len(uv), type='VEC2'))
+        accessors.append(dict(bufferView=add(f.tobytes(), 34963), componentType=5125, count=f.size, type='SCALAR'))
+        if h not in by_hash:
+            by_hash[h] = len(imgs)
+            imgs.append(dict(hash=h, mime=mime)); texs.append(dict(source=len(texs), sampler=0))
+            mats.append(dict(doubleSided=True, extensions=dict(KHR_materials_unlit={}),
+                             pbrMetallicRoughness=dict(baseColorTexture=dict(index=by_hash[h]), metallicFactor=0, roughnessFactor=1)))
+        prims.append(dict(attributes=dict(POSITION=a0, TEXCOORD_0=a0 + 1), indices=a0 + 2, material=by_hash[h]))
+    geo = b''.join(blobs)
+
+    def doc_for(images, buffers, bviews):
+        d = dict(asset=dict(version='2.0', generator='cow_store'), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+                 extensionsUsed=['KHR_materials_unlit'], meshes=[dict(primitives=prims)], materials=mats, textures=texs,
+                 images=images, samplers=[dict(magFilter=9729, minFilter=9987, wrapS=33071, wrapT=33071)],
+                 buffers=buffers, bufferViews=bviews, accessors=accessors)
+        if extras:
+            d['extras'] = extras
+        return d
+    files = lambda im: store / f"{im['hash']}.{EXT.get(im['mime'], 'bin')}"
+    if gltf:                                            # the shared form: geometry here, atlases by reference
+        stem.with_suffix('.bin').write_bytes(geo)
+        rel = Path('cow_store') if store.parent == stem.parent else store
+        images = [dict(uri=str(rel / files(im).name), mimeType=im['mime']) for im in imgs]
+        stem.with_suffix('.gltf').write_text(json.dumps(doc_for(images, [dict(uri=stem.with_suffix('.bin').name, byteLength=len(geo))], views)))
+    if pack:                                            # one file: each distinct atlas once, the bytes as stored
+        bviews = list(views); chunks = [geo]; off = len(geo); images = []
+        for im in imgs:
+            b = files(im).read_bytes()
+            bviews.append(dict(buffer=0, byteOffset=off, byteLength=len(b)))
+            images.append(dict(bufferView=len(bviews) - 1, mimeType=im['mime']))
+            pad = b'\0' * (-len(b) % 4); chunks.append(b + pad); off += len(b) + len(pad)
+        text = json.dumps(doc_for(images, [dict(byteLength=off)], bviews), separators=(',', ':')).encode()
+        text += b' ' * (-len(text) % 4)
+        total = 12 + 8 + len(text) + 8 + off
+        assert total < 2 ** 31, f'{stem}.glb would be {total / 2**30:.1f} GB'
+        with open(stem.with_suffix('.glb'), 'wb') as s:
+            s.write(struct.pack('<III', 0x46546C67, 2, total) + struct.pack('<II', len(text), 0x4E4F534A) + text
+                    + struct.pack('<II', off, 0x004E4942))
+            for c in chunks:
+                s.write(c)
+    return dict(atlases=len(imgs), faces=int(sum(len(p[1]) for p in parts)), geometry_mb=len(geo) / 2 ** 20)
 
 
 def glass_share(capture, M, dims, every=4):
