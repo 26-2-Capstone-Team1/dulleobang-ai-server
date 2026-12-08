@@ -1,0 +1,16 @@
+# sam3d: SAM 3D Objects, multi-view fork (sam3d_infer). pytorch3d and kaolin are built for torch 2.5.1 + CUDA 12.1,
+# so this environment cannot share torch with the others. Install the fork's own requirements first, then:
+# Python 3.11, CUDA 12.1
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1
+torchvision==0.20.1
+numpy==1.26.4
+transformers==4.39.3
+timm==0.9.16
+peft==0.10.0
+gsplat==1.5.3
+open3d==0.18.0
+xatlas==0.0.9
+--find-links https://nvidia-kaolin.s3.us-east-2.amazonaws.com/torch-2.5.1_cu121.html
+kaolin==0.17.0
+pytorch3d @ git+https://github.com/facebookresearch/pytorch3d.git@V0.7.8

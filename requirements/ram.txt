@@ -1,0 +1,10 @@
+# ram: RAM++ (tags). RAM++ needs transformers 4.x and timm 0.4, which SAM 3 (transformers 5) cannot share
+# Python 3.12, CUDA 12.6
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.7.1
+torchvision==0.22.1
+numpy
+pillow
+transformers==4.46.3
+timm==0.4.12
+ram @ git+https://github.com/xinyu1205/recognize-anything.git

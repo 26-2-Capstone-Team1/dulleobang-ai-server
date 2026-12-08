@@ -1,0 +1,22 @@
+# base: geometry, poses, depth, shell, planes, texture bake (Triton), objects, fill, structure, export, furniture capture
+# Python 3.11, CUDA 12.6
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.7.1
+torchvision==0.22.1
+triton==3.3.1
+numpy==1.26.4
+scipy==1.17.1
+scikit-image==0.26.0
+opencv-python==4.11.0.86
+pillow==13.0.0
+matplotlib==3.11.2
+open3d==0.20.0
+trimesh==5.2.1
+mapbox_earcut==2.1.0
+pymeshlab==2025.7.post1
+xatlas==0.0.11
+lpips==0.1.4
+simple-lama-inpainting
+nvdiffrast @ git+https://github.com/NVlabs/nvdiffrast.git@v0.4.0
+lightglue @ git+https://github.com/cvg/LightGlue.git
+# PromptDA and Prior Depth Anything are checked out under $ART/ext and put on the path by the depth module

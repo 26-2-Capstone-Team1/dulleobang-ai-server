@@ -1,0 +1,15 @@
+# sam3: SAM 3 and Grounding DINO (segment), the fill model (fill_gen)
+# Python 3.12, CUDA 12.6
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.7.1
+torchvision==0.22.1
+numpy>=2
+scipy
+opencv-python
+pillow
+transformers==5.23.0
+huggingface_hub
+safetensors==0.8.0
+diffusers==0.43.0
+accelerate==1.16.0
+peft
