@@ -12,9 +12,11 @@ import struct
 import sys
 import time
 
+import cv2
 import numpy as np
+import trimesh
 
-from .util import compact_geometry, read_corners, read_triangles, write_glb
+from .util import compact_geometry, read_corners, read_triangles, write_glb, no_mipmaps, unlit_textures
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -419,7 +421,127 @@ def main_export_space():
         sys.exit(1)
 
 
-COMMANDS = {'export_space': main_export_space}
+NAMES = (('chair', 'chair'), ('desk', 'table'), ('table', 'table'), ('lectern', 'lectern'), ('podium', 'lectern'),
+         ('sofa', 'sofa'), ('bed', 'bed'), ('storage', 'storage'), ('cabinet', 'storage'), ('shelf', 'storage'),
+         ('wardrobe', 'storage'), ('refrigerator', 'refrigerator'), ('television', 'television'), ('monitor', 'television'),
+         ('washer', 'washerDryer'), ('oven', 'oven'), ('stove', 'stove'), ('sink', 'sink'), ('toilet', 'toilet'),
+         ('light', 'light'), ('curtain', 'curtain'), ('clock', 'clock'), ('purifier', 'electronics'))
+def category(name, word=None):
+    text = (word or re.sub(r'^(auto_|s3d_|seat_)', '', name)).lower()
+    for key, value in NAMES:
+        if key in text:
+            return value
+    return re.sub(r'[_ ]\d+.*$', '', text) or 'object'
+def mesh_of(path):
+    scene = trimesh.load(path, force='scene', process=False)
+    return scene.dump(concatenate=True) if hasattr(scene, 'dump') else scene
+def footprint_yaw(vertices):
+    """yaw (about ARKit +Y) of the smallest rectangle round the piece's footprint, its width axis the rectangle's longer
+    side; capture-world vertices (Z up)."""
+    (_, _), (w, h), angle = cv2.minAreaRect(vertices[:, :2].astype(np.float32))
+    a = np.radians(angle + (90.0 if h > w else 0.0))
+    axis = TO_ARKIT @ np.array([np.cos(a), np.sin(a), 0.0])          # the width axis in ARKit
+    return float(np.arctan2(-axis[2], axis[0]))
+def piece_glb(mesh, target, yaw):
+    """the piece in its own frame (centre of its box along the yawed axes at the origin); returns position, dimensions."""
+    turn = yaw_turn(yaw)
+    local = mesh.vertices @ TO_ARKIT.T @ turn
+    low, high = local.min(0), local.max(0)
+    position = np.round(turn @ ((low + high) / 2), 6)
+    out = mesh.copy()
+    out.vertices = (mesh.vertices @ TO_ARKIT.T - position) @ turn
+    out.export(target)
+    return position, high - low
+def roomplan_boxes(plan):
+    boxes = []
+    for entry in (plan or {}).get('objects', []):
+        cat = next(iter(entry['category'])) if isinstance(entry.get('category'), dict) else entry.get('category')
+        boxes.append((cat, matrix_of(entry), [float(v) for v in entry['dimensions']], entry.get('identifier')))
+    return boxes
+def main_export_space_hq():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--capture', required=True); ap.add_argument('--room', default='room_final.glb')
+    ap.add_argument('--out', type=Path); ap.add_argument('--collision-faces', type=int, default=50000)
+    ap.add_argument('--compact', type=int, default=1)
+    args = ap.parse_args()
+    began = time.time()
+    folder = WEB / args.capture; out = args.out or folder / 'export'
+    (out / 'objects').mkdir(parents=True, exist_ok=True)
+    for stale in [*(out / 'objects').glob('*.glb'), out / 'collision.glb', out / 'points.ply']:
+        stale.unlink(missing_ok=True)
+    source = Path(json.loads((SCENES / f'{args.capture}_960_rgbd/scene.json').read_text())['source'])
+    plan = json.loads((source / 'roomplan.json').read_text()) if (source / 'roomplan.json').is_file() else None
+    meta = json.loads((source / 'meta.json').read_text()) if (source / 'meta.json').is_file() else {}
+
+    room = folder / args.room
+    moved_glb(room, out / 'room.glb', lambda vertices: vertices @ TO_ARKIT.T)
+    thinned = collision_glb(out / 'room.glb', out / 'collision.glb', args.collision_faces)
+
+    boxes = roomplan_boxes(plan)
+    words = {}
+    checked = SCENES.parent / 'runs' / f'{args.capture}_objects' / 'checked.json'
+    if checked.is_file():
+        words = {f"auto_{row['name']}": row['word'] for row in json.loads(checked.read_text()) if row.get('ok')}
+    objects, misses = [], {}
+    for entry in json.loads((folder / 'furniture.json').read_text()):
+        name, path = entry['name'], folder / entry['file']
+        if not path.is_file():
+            continue
+        mesh = mesh_of(path)
+        cat = category(name, words.get(name))
+        centre = TO_ARKIT @ mesh.bounds.mean(0)
+        near = [(np.linalg.norm(M[:3, 3] - centre), c, M, d, ident) for c, M, d, ident in boxes if c == cat]
+        near = min(near, key=lambda r: r[0]) if near else None
+        if near and near[0] < 0.5:
+            yaw, roomplan = heading(near[2][:3, :3]), dict(position=xyz(near[2][:3, 3]), rotation=turning(heading(near[2][:3, :3])), dimensions=sizes(near[3]))
+        else:
+            yaw, roomplan = footprint_yaw(mesh.vertices), None
+        yaw = round(yaw, 8)
+        object_id = re.sub(r'[^A-Za-z0-9._-]', '_', (near[4] if near and near[0] < 0.5 and near[4] else name))
+        uri = f'objects/{object_id}.glb'
+        position, dims = piece_glb(mesh, out / uri, yaw)
+        back = mesh_of(out / uri).vertices @ yaw_turn(yaw).T + position
+        misses[name] = float(np.linalg.norm(back - mesh.vertices @ TO_ARKIT.T, axis=1).max())
+        objects.append(dict(objectId=object_id, category=cat, position=xyz(position), rotation=turning(yaw), dimensions=sizes(dims),
+                            ownershipType=OWNERSHIP, removable=not is_fixed(cat), separated=True, meshUri=uri, name=name,
+                            label=entry.get('label') or entry.get('shown_as'), source='sam3d' if name.startswith('auto_') else 'placed',
+                            roomPlan=roomplan or dict(position=xyz(position), rotation=turning(yaw), dimensions=sizes(dims))))
+    compacted = {path.relative_to(out).as_posix(): compact_geometry(path) for path in sorted(out.rglob('*.glb'))} if args.compact else {}
+    windows_only = dict(plan, doors=[]) if plan else None
+    glass, left = glass_of(windows_only, [])
+    turned = read_triangles(out / 'room.glb').reshape(-1, 3)
+    floor_z = float(np.percentile(turned[:, 1], 1))
+    space = {'version': VERSION, 'capture': args.capture, 'captureId': meta.get('captureId'), 'frame': FRAME, 'captureCoordinate': meta.get('coordinate'),
+             'units': dict(length='metre', yaw='radians about +Y, counter-clockwise seen from above: world = R_y(yaw) local + position, '
+                                               'R_y = [[cos, 0, sin], [0, 1, 0], [-sin, 0, cos]]; yawDegrees the same in degrees'),
+             '3dgsUri': None, 'pointsUri': None, 'collisionGeometryUri': 'collision.glb' if thinned else 'room.glb',
+             'meshRoom': dict(uri='room.glb', frame=FRAME, source=room.name, textured=True,
+                              collision=dict(uri='collision.glb', **thinned) if thinned else dict(uri='room.glb', reason='the room itself')),
+             'roomGeometry': room_geometry(plan, floor_z), 'objects': objects, 'glass': glass, 'built': int(time.time())}
+    space = json.loads(json.dumps(space))
+    source_v = read_triangles(room).reshape(-1, 3)
+    exact = bool(np.array_equal(turned, (source_v @ TO_ARKIT.T).astype(np.float32)))
+    geometry = space['roomGeometry']
+    floor_ok = abs(geometry['floorHeight'] - floor_z) <= FLOOR_WITHIN
+    pieces = {name: dict(miss_mm=round(miss * 1000, 4), ok=miss <= PLACED_WITHIN) for name, miss in misses.items()}
+    check = dict(objects=pieces, room=dict(file=room.name, triangles=int(len(turned) // 3), vertices_turned_exactly=exact, ok=exact),
+                 floor=dict(floorHeight=geometry['floorHeight'], mesh_floor_y=round(floor_z, 4),
+                            difference_cm=round((geometry['floorHeight'] - floor_z) * 100, 1), ok=floor_ok),
+                 glass=dict(drawn=len(glass), left_out=left))
+    check['ok'] = all(row['ok'] for row in pieces.values()) and exact and floor_ok
+    space['selfCheck'] = check
+    (out / 'space.json').write_text(json.dumps(space, indent=1, ensure_ascii=False))
+    for path in out.rglob('*.glb'):
+        no_mipmaps(path)
+        unlit_textures(path)
+    print(f"self-check {'ok' if check['ok'] else 'FAILED'}: room {check['room']['triangles']:,} triangles, {len(objects)} pieces "
+          f"(worst {max(misses.values(), default=0) * 1000:.3f} mm), floor {check['floor']['difference_cm']:+.1f} cm, {len(glass)} windows "
+          f"-> {out / 'space.json'} in {time.time() - began:.1f} s")
+    if not (all(row['ok'] for row in pieces.values()) and exact):
+        raise SystemExit(1)
+
+
+COMMANDS = {'export_space': main_export_space, 'export_space_hq': main_export_space_hq}
 
 
 def main():
