@@ -22,7 +22,7 @@ import trimesh
 
 from .common import load_mesh, planes
 from .shell import clutter_faces
-from .util import write_glb_multi
+from .util import write_glb_multi, read_parts, write_version, store_dir
 
 ART = os.environ.get('ART', '/data/indoor-ai-poc')          # data root: scenes, runs, models, checkpoints
 
@@ -451,6 +451,45 @@ def main_room_debris():
     print(f'{int(drop.sum()):,} faces out ({ar[drop].sum():.2f} m2) -> {a.out}')
 
 
+WEB = Path(ART + '/web/pointmesh'); SC = Path(ART + '/scenes')
+def main_dedupe_backfaces():
+    ap = argparse.ArgumentParser(); ap.add_argument('--capture', required=True); ap.add_argument('--room', required=True)
+    ap.add_argument('--out', required=True); ap.add_argument('--q', type=float, default=1e-4)
+    a = ap.parse_args()
+    W = WEB / a.capture; st = store_dir(a.capture)
+    cams = np.load(SC / f'{a.capture}_960_rgbd/refine/refined_drop.npz')['c2w'][::10, :3, 3]
+    parts = read_parts(W / a.room, st)[0]
+    keys, owner = [], []
+    for pi, (v, f, uv, h, m) in enumerate(parts):
+        T = np.round(v[f].astype(np.float64) / a.q).astype(np.int64)
+        T.sort(axis=1)                                                   # same corner set whatever the winding
+        k = T.reshape(len(f), 9)
+        keys.append(k); owner.append(np.c_[np.full(len(f), pi), np.arange(len(f))])
+    K = np.concatenate(keys); O = np.concatenate(owner)
+    _, inv, cnt = np.unique(K, axis=0, return_inverse=True, return_counts=True)
+    dup = cnt[inv] > 1
+    drop = [np.zeros(len(p[1]), bool) for p in parts]
+    if dup.any():
+        groups = {}
+        for row in np.nonzero(dup)[0]:
+            groups.setdefault(int(inv[row]), []).append(row)
+        for rows in groups.values():
+            score, nrms = [], []
+            for r in rows:
+                pi, fi = O[r]; v, f = parts[pi][0], parts[pi][1]; t = v[f[fi]].astype(np.float64)
+                n = np.cross(t[1] - t[0], t[2] - t[0]); n /= np.linalg.norm(n) + 1e-12; c = t.mean(0)
+                d = cams - c; dist = np.linalg.norm(d, axis=1)
+                score.append(int(((d @ n) > 0.05 * dist)[dist < 6].sum())); nrms.append(n)
+            bi = int(np.argmax(score)); best = rows[bi]
+            for r, n in zip(rows, nrms):                                   # only the reversed copies go; same-facing
+                if r != best and float(n @ nrms[bi]) < -0.5:               # overlaps (two bakes of one floor) stay
+                    drop[O[r][0]][O[r][1]] = True
+    out = [(v, f[~dr], uv, h, m) for (v, f, uv, h, m), dr in zip(parts, drop)]
+    n = int(sum(d.sum() for d in drop))
+    info = write_version(W / a.out, out, st, extras=dict(base=a.room, dropped=f'{n} back-face duplicates'))
+    print(f'{n:,} duplicate (back-facing) triangles dropped -> {a.out}.glb ({info["faces"]:,} faces)')
+
+
 WEB = Path(ART + '/web/pointmesh')
 SCENES = Path(ART + '/scenes')
 BUILT_IN = {'sink', 'toilet', 'washerDryer', 'stove', 'oven', 'dishwasher', 'bathtub', 'fireplace'}
@@ -706,7 +745,7 @@ def main_demagenta():
     write_glb_multi(sys.argv[2], parts, mime='image/jpeg'); print(f'{tot:,} magenta texels filled -> {sys.argv[2]}')
 
 
-COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_rule': main_door_rule, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'collision_export': main_collision_export, 'wall_backing': main_wall_backing, 'demagenta': main_demagenta}
+COMMANDS = {'glb_carve': main_glb_carve, 'glb_floating': main_glb_floating, 'door_rule': main_door_rule, 'door_frames': main_door_frames, 'room_debris': main_room_debris, 'dedupe_backfaces': main_dedupe_backfaces, 'collision_export': main_collision_export, 'wall_backing': main_wall_backing, 'demagenta': main_demagenta}
 
 
 def main():
