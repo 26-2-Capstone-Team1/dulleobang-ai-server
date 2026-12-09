@@ -22,6 +22,9 @@ iPhone으로 촬영한 방(사진, LiDAR 깊이, ARKit 카메라 위치, RoomPla
 ## 실행
 
 ```bash
+# 앱이 촬영 중에 나눠 올린 묶음을 검증하고 촬영 폴더 하나로 합치기
+python -m dulleobang_ai.capture merge_chunks --session session.json --chunks <묶음 폴더> --out <촬영 폴더>
+
 # 방 한 건 (단계별로 필요한 Python 환경을 골라 실행합니다)
 python -m dulleobang_ai.run_room --capture capture_<id8> --capture-dir <압축 푼 촬영 폴더> --gpu 0
 
@@ -31,9 +34,14 @@ python -m dulleobang_ai.run_room --capture capture_<id8> --stages bake fill stru
 # 모듈의 개별 명령
 python -m dulleobang_ai.planes stage_box --capture capture_<id8> --glb room_geom.glb --out stage --find 1
 
+# 결과를 백엔드에 올린 뒤, 이 촬영이 AI 서버에 남긴 파일 지우기
+python -m dulleobang_ai.run_room --capture capture_<id8> --clean
+
 # 가구 촬영 한 건 (작업 경로와 옵션은 환경변수로 받습니다)
 python -m dulleobang_ai.furniture.pipeline pipeline
 ```
+
+백엔드 AI 워커가 부르는 순서와 종료 코드는 [docs/worker.md](docs/worker.md)에 있습니다.
 
 각 단계는 결과 파일이 있으면 건너뛰고(`--force`로 다시 실행), 단계별 시간은 `runs/<capture>_room/timing.json`에
 기록됩니다.
@@ -55,3 +63,4 @@ Python 환경은 네 개입니다. SAM 3(transformers 5), RAM++(transformers 4.x
 
 - [docs/pipeline.md](docs/pipeline.md): 단계별 설계와 입력·출력
 - [docs/environments.md](docs/environments.md): 실행 환경과 모델 가중치
+- [docs/worker.md](docs/worker.md): 백엔드 AI 워커와의 연동(촬영 묶음, 실행, 정리, 종료 코드)
