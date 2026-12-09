@@ -2,6 +2,7 @@
 collision data and export/space.json for the backend.
 
     python -m dulleobang_ai.run_room --capture capture_<id8> --capture-dir <extracted capture> [--gpu 0] [--stages ...]
+    python -m dulleobang_ai.run_room --capture capture_<id8> --clean     (after the worker has uploaded the results)
 
 Stages (each runs its commands in the Python environment the command needs; a finished stage is skipped, --force runs
 it again; seconds per stage in runs/<capture>_room/timing.json):
@@ -29,6 +30,7 @@ from pathlib import Path
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,7 +52,7 @@ SAM3D_FORK = ART / 'vendor/MV-SAM3D'
 
 
 class Room:
-    def __init__(self, capture, capture_dir, gpu):
+    def __init__(self, capture, capture_dir, gpu, make=True):
         self.c, self.capture_dir, self.gpu = capture, capture_dir, str(gpu)
         self.W = ART / 'web/pointmesh' / capture                 # the room's files (viewer, exports)
         self.B = ART / 'scenes' / f'{capture}_960_rgbd'          # scene bundle (photos, depth, poses)
@@ -60,7 +62,7 @@ class Room:
         self.O = ART / 'runs' / f'{capture}_objects'             # object list, SAM 3D models, placed pieces
         self.WK = ART / 'scenes' / f'{capture}_mesh' / 'sam3d_auto'
         self.L = ART / 'runs' / f'{capture}_room'                # logs and timing
-        for d in (self.W, self.O, self.L):
+        for d in (self.W, self.O, self.L) if make else ():
             d.mkdir(parents=True, exist_ok=True)
 
     def run(self, env, module, command, *args, gpu=True, extra_env=None, check=True):
@@ -75,6 +77,17 @@ class Room:
         with open(self.log, 'a') as log:
             log.write(f'\n$ {" ".join(cmd)}\n'); log.flush()
             return subprocess.run(cmd, cwd=REPO, env=env_vars, stdout=log, stderr=subprocess.STDOUT, check=check).returncode
+
+    def clean(self):
+        """every file this capture left on the AI server: scene bundle, intermediate results, logs and the exported room
+        (several GB a room); only folders under ART named after this capture"""
+        gone = 0
+        for d in (self.B, self.colmap, self.S.parent, self.O, self.L, self.W):
+            d = Path(d).resolve()
+            if d.is_dir() and d.is_relative_to(ART.resolve()) and self.c in d.name:
+                gone += sum(f.stat().st_size for f in d.rglob('*') if f.is_file() and not f.is_symlink())
+                shutil.rmtree(d)
+        return gone
 
     def floor(self):
         return json.loads((self.W / 'room_planes.json').read_text())['floor']
@@ -282,10 +295,16 @@ def main():
     ap.add_argument('--capture', required=True); ap.add_argument('--capture-dir', default='')
     ap.add_argument('--gpu', default=os.environ.get('GPU_INDEX', '0')); ap.add_argument('--stages', nargs='*', default=ORDER)
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--clean', action='store_true', help="delete this capture's files on the AI server and stop")
     a = ap.parse_args()
+    if not re.fullmatch(r'capture_[0-9a-f]{8}', a.capture):
+        ap.error('--capture is capture_ and the first 8 hex digits of the capture id')
     unknown = [s for s in a.stages if s not in ORDER]
     if unknown:
         ap.error(f'unknown stages {unknown}; stages: {" ".join(ORDER)}')
+    if a.clean:
+        print(f'{a.capture}: {Room(a.capture, "", a.gpu, make=False).clean() / 2**30:.2f} GiB removed', flush=True)
+        return
     r = Room(a.capture, a.capture_dir, a.gpu)
     timing_file = r.L / 'timing.json'
     timing = json.loads(timing_file.read_text())['seconds'] if timing_file.is_file() else {}
