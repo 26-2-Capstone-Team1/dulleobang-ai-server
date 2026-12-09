@@ -4,11 +4,15 @@ bundle the pipeline reads, and the chunks the app uploads while it records merge
     python -m dulleobang_ai.capture prepare_capture bundle --capture-dir DIR --scenes SCENES --expect CAPTURE
     python -m dulleobang_ai.capture merge_chunks --session session.json --chunks DIR --out CAPTURE_DIR
 """
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import argparse
+import hashlib
 import json
+import shutil
+import stat
 import struct
 import sys
+import zipfile
 
 from PIL import Image
 import numpy as np
@@ -252,13 +256,184 @@ def main_prepare_capture():
     args.run(args)
 
 
+FORMATS = {1}
+FRAME_DIRS = ('frames', 'depth', 'confidence')               # one file per frame, required
+OPTIONAL_DIRS = ('depth_vis', 'confidence_vis')              # one file per frame when present
+SUFFIX = {'frames': '.jpg', 'depth': '.png', 'confidence': '.png', 'depth_vis': '.jpg', 'confidence_vis': '.png'}
+LAST_FILES = ('meta.json', 'depth.json')                     # required in the last chunk; any other top-level file is copied
+MAX_ENTRIES = 20000                                          # files in one chunk
+MAX_UNPACKED = 4 << 30                                       # bytes one chunk may unpack to
+MAX_RATIO = 200                                              # unpacked / packed, for one entry
+class InvalidCapture(Exception):
+    """the chunks cannot make a capture; retrying does not help"""
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+def safe_names(zf, label):
+    """the entries of a chunk, refused when one could write outside the folder or unpack to far more than it holds"""
+    infos = zf.infolist()
+    if len(infos) > MAX_ENTRIES:
+        raise InvalidCapture(f'{label}: {len(infos)} entries, at most {MAX_ENTRIES}')
+    total = 0
+    for info in infos:
+        name = PurePosixPath(info.filename)
+        if info.filename.startswith('/') or '\\' in info.filename or '..' in name.parts or ':' in name.parts[0]:
+            raise InvalidCapture(f'{label}: unsafe path {info.filename!r}')
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise InvalidCapture(f'{label}: link {info.filename!r}')
+        if info.compress_size and info.file_size / info.compress_size > MAX_RATIO:
+            raise InvalidCapture(f'{label}: {info.filename!r} unpacks to {info.file_size / info.compress_size:.0f}x its size')
+        total += info.file_size
+    if total > MAX_UNPACKED:
+        raise InvalidCapture(f'{label}: unpacks to {total / 2**30:.1f} GiB, at most {MAX_UNPACKED / 2**30:.0f}')
+    return {i.filename for i in infos if not i.is_dir()}
+def read_chunk(path, session_id, label):
+    with zipfile.ZipFile(path) as zf:
+        names = safe_names(zf, label)
+        if 'chunk.json' not in names:
+            raise InvalidCapture(f'{label}: no chunk.json')
+        head = json.loads(zf.read('chunk.json'))
+    if head.get('format') not in FORMATS:
+        raise InvalidCapture(f'{label}: format {head.get("format")!r}, this version reads {sorted(FORMATS)}')
+    if head.get('sessionId') != session_id:
+        raise InvalidCapture(f'{label}: session {head.get("sessionId")!r}, expected {session_id!r}')
+    first, end = head.get('frames', [None, None])
+    if not (isinstance(first, int) and isinstance(end, int) and 0 <= first < end):
+        raise InvalidCapture(f'{label}: frame range {head.get("frames")!r}')
+    count = end - first
+    for key in ('poses', 'depthFrames'):
+        rows = head.get(key) or []
+        if len(rows) != count:
+            raise InvalidCapture(f'{label}: {len(rows)} {key} rows for {count} frames')
+        for k, row in enumerate(rows):
+            if not isinstance(row, dict) or row.get('frameId', first + k) != first + k:
+                raise InvalidCapture(f'{label}: {key} row {k} is frame {row.get("frameId") if isinstance(row, dict) else row!r}, '
+                                     f'expected {first + k}')
+    for d in FRAME_DIRS + OPTIONAL_DIRS:
+        want = {f'{d}/{i:06d}{SUFFIX[d]}' for i in range(first, end)}
+        have = {n for n in names if n.startswith(d + '/')}
+        if d in OPTIONAL_DIRS and not have:
+            continue
+        if have != want:
+            missing, extra = sorted(want - have), sorted(have - want)
+            raise InvalidCapture(f'{label}: {d}/ does not hold frames {first}-{end - 1} exactly'
+                                 f' (missing {missing[:3]}, extra {extra[:3]})')
+    if head.get('last'):
+        for name in LAST_FILES:
+            if name not in names:
+                raise InvalidCapture(f'{label}: the last chunk has no {name}')
+    return head, names
+def check(session, chunk_dir):
+    """every chunk checked against the session and against each other: [(index, path, head, names)] in frame order"""
+    sid, count, frames = session.get('sessionId'), session.get('chunkCount'), session.get('frameCount')
+    rows = session.get('chunks') or []
+    if not sid or not isinstance(count, int) or not isinstance(frames, int) or len(rows) != count:
+        raise InvalidCapture(f'session record: {len(rows)} chunks listed for chunkCount {count!r}')
+    if sorted(r['index'] for r in rows) != list(range(count)):
+        raise InvalidCapture('session record: chunk indices are not 0..chunkCount-1')
+    out = []
+    for r in sorted(rows, key=lambda r: r['index']):
+        label = f'chunk {r["index"]}'
+        path = chunk_dir / f'chunk-{r["index"]:04d}.zip'
+        if not path.is_file():
+            raise InvalidCapture(f'{label}: {path.name} was not downloaded')
+        if path.stat().st_size != r['byteSize'] or sha256_of(path) != r['sha256']:
+            raise InvalidCapture(f'{label}: size or SHA-256 differs from the session record')
+        head, names = read_chunk(path, sid, label)
+        if head.get('index') != r['index']:
+            raise InvalidCapture(f'{label}: chunk.json says index {head.get("index")!r}')
+        out.append((r['index'], path, head, names))
+    out.sort(key=lambda c: c[2]['frames'][0])
+    expect = 0
+    for index, _, head, _ in out:
+        first, end = head['frames']
+        if first != expect:
+            raise InvalidCapture(f'chunk {index}: starts at frame {first}, expected {expect} '
+                                 f'({"gap" if first > expect else "overlap"})')
+        expect = end
+    if expect != frames:
+        raise InvalidCapture(f'the chunks hold {expect} frames, the session recorded {frames}')
+    stamps = [row['ts'] for _, _, head, _ in out for row in head['poses'] if 'ts' in row]
+    for k in range(1, len(stamps)):
+        if not stamps[k] > stamps[k - 1]:
+            raise InvalidCapture(f'timestamps do not increase at frame {k} ({stamps[k - 1]} then {stamps[k]})')
+    lasts = [c[0] for c in out if c[2].get('last')]
+    if lasts != [count - 1] or out[-1][0] != count - 1:
+        raise InvalidCapture(f'last chunk: {lasts}, expected only chunk {count - 1}, holding the final frames')
+    return out
+def merge(chunks, tmp):
+    poses, depth_rows = [], []
+    for index, path, head, names in chunks:
+        with zipfile.ZipFile(path) as zf:
+            for name in sorted(names):
+                top = name.split('/', 1)[0]
+                if name == 'chunk.json' or ('/' not in name and not head.get('last')):
+                    continue
+                if '/' in name and top not in FRAME_DIRS + OPTIONAL_DIRS:
+                    continue                                   # nothing else is read from a chunk
+                target = tmp / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(name) as src, open(target, 'wb') as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+        poses += head['poses']
+        depth_rows += head['depthFrames']
+    (tmp / 'poses.json').write_text(json.dumps(poses))
+    meta = json.loads((tmp / 'meta.json').read_text())
+    if meta.get('frameCount', len(poses)) != len(poses):
+        raise InvalidCapture(f'meta.json frameCount {meta.get("frameCount")} for {len(poses)} frames')
+    depth = json.loads((tmp / 'depth.json').read_text())
+    depth.update(frames=depth_rows, frameCount=len(depth_rows))
+    (tmp / 'depth.json').write_text(json.dumps(depth, ensure_ascii=False))
+def main_merge_chunks():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--session', type=Path, required=True, help="the backend's record of the closed session (JSON)")
+    ap.add_argument('--chunks', type=Path, required=True, help='folder holding chunk-0000.zip, chunk-0001.zip, ...')
+    ap.add_argument('--out', type=Path, required=True, help='capture folder to create')
+    a = ap.parse_args()
+    out = a.out.resolve()
+    session = json.loads(a.session.read_text())
+    done = out / 'merged.json'
+    if done.is_file() and json.loads(done.read_text()).get('session') == session:
+        print(f'{out}: already merged', flush=True)
+        return 0
+    try:
+        chunks = check(session, a.chunks)
+    except InvalidCapture as error:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        (out.parent / 'error.json').write_text(json.dumps(dict(
+            code='INVALID_CAPTURE', message='촬영 파일이 온전하지 않아 다시 촬영이 필요합니다.', detail=str(error),
+            stage='merge_chunks', retryable=False), ensure_ascii=False))
+        print(f'invalid capture: {error}', file=sys.stderr, flush=True)
+        return 2
+    tmp = out.with_name(out.name + '.partial')
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        merge(chunks, tmp)
+    except InvalidCapture as error:
+        shutil.rmtree(tmp, ignore_errors=True)
+        (out.parent / 'error.json').write_text(json.dumps(dict(
+            code='INVALID_CAPTURE', message='촬영 파일이 온전하지 않아 다시 촬영이 필요합니다.', detail=str(error),
+            stage='merge_chunks', retryable=False), ensure_ascii=False))
+        print(f'invalid capture: {error}', file=sys.stderr, flush=True)
+        return 2
+    (tmp / 'merged.json').write_text(json.dumps(dict(session=session), ensure_ascii=False))
+    shutil.rmtree(out, ignore_errors=True)
+    tmp.rename(out)
+    print(f'{out}: {session["frameCount"]} frames from {len(chunks)} chunks', flush=True)
+    return 0
+
+
 
 def write_json(path, value):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
 
 
-COMMANDS = {'prepare_capture': main_prepare_capture}
+COMMANDS = {'prepare_capture': main_prepare_capture, 'merge_chunks': main_merge_chunks}
 
 
 def main():
